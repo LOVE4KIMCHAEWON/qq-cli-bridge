@@ -46,6 +46,9 @@
       "minHeight": 200,
       "rateLimitPerMinute": 12,
       "maxImagesPerRequest": 3,
+      "pinterest": {
+        "enabled": true
+      },
       "ddgs": {
         "enabled": true
       },

@@ -81,7 +81,8 @@ Troubleshooting
 - "Another qqbridge instance is running": menu option 4, then start again.
 - Codex refuses to start: run menu option 6 (verification) and read the
   reported reason.
-- Image search returns nothing: DuckDuckGo may be rate-limiting; wait and
+- Image search returns nothing: Pinterest is tried first, then DuckDuckGo
+  (DDGS). Either may be rate-limiting; wait and
   retry. Chat keeps working.
 
 Full documentation: app\README.md and app\docs\

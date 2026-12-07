@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may break).
 
+## [0.1.2] - 2026-12-07
+
+### Changed
+
+- **Pinterest is now the default image provider**, with automatic DDGS
+  fallback. `pinterest.enabled` and `pinterest.authorized` default to `true`,
+  and `pinterest.sdkPath` defaults to `QQBRIDGE_PINTEREST_SDK_PATH` or the
+  bundled copy. Set `bridge.images.pinterest.enabled` to `false` to opt out.
+- The Windows release bundles the Pinterest guest SDK
+  (ReverserID/Pinterest-Unofficial-API @ `941014d`). It is compiled at build
+  time from source-manifest-verified sources and lives in
+  `app/vendor/pinterest-unofficial`, with its MIT notice in
+  THIRD-PARTY-NOTICES.txt.
+- The launcher health check and wizard now also check Pinterest, with an
+  optional live test.
+
 ## [0.1.1] - 2026-12-07
 
 Reliability release. The portable Windows ZIP still works out of the box:

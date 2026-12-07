@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { projectRoot } from "../../paths.js";
 import { SlidingWindowRateLimiter } from "../rate-limit.js";
 import type { ImageSearchHit, PinterestProviderConfig } from "../types.js";
 import { dedupeHits, type ImageSearchProvider } from "./types.js";
@@ -23,14 +24,33 @@ export interface PinterestGuestClient {
 
 type ClientFactory = (fetchImpl: typeof fetch) => Promise<PinterestGuestClient>;
 
-export function pinterestConfigured(config?: PinterestProviderConfig): boolean {
-  if (!config?.enabled || !config.authorized || !config.sdkPath || !isAbsolute(config.sdkPath) || !/\.m?js$/iu.test(config.sdkPath)) return false;
+/** Where the portable release ships the pinned SDK (app/vendor/...). */
+export function bundledPinterestSdkPath(): string {
+  return join(projectRoot(), "vendor", "pinterest-unofficial", "dist", "index.js");
+}
+
+/**
+ * Pinterest is on by default. Unset fields fall back to: enabled, authorized,
+ * and the SDK from QQBRIDGE_PINTEREST_SDK_PATH or the bundled vendor copy.
+ * An explicit `enabled: false` or `authorized: false` turns it off.
+ */
+export function resolvePinterestConfig(config?: PinterestProviderConfig): PinterestProviderConfig {
+  return {
+    enabled: config?.enabled ?? true,
+    authorized: config?.authorized ?? true,
+    sdkPath: config?.sdkPath?.trim() || process.env.QQBRIDGE_PINTEREST_SDK_PATH?.trim() || bundledPinterestSdkPath(),
+  };
+}
+
+export function pinterestConfigured(input?: PinterestProviderConfig): boolean {
+  const config = resolvePinterestConfig(input);
+  if (!config.enabled || !config.authorized || !config.sdkPath || !isAbsolute(config.sdkPath) || !/\.m?js$/iu.test(config.sdkPath)) return false;
   try { return statSync(config.sdkPath).isFile(); } catch { return false; }
 }
 
 export function tryCreatePinterestProvider(config?: PinterestProviderConfig, fetchImpl = fetch): PinterestImageProvider | undefined {
   if (!pinterestConfigured(config)) return;
-  const entry = pathToFileURL(config!.sdkPath!).href;
+  const entry = pathToFileURL(resolvePinterestConfig(config).sdkPath!).href;
   return new PinterestImageProvider(async (guardedFetch) => {
     const { PinterestClient } = await import(entry);
     return new PinterestClient({ baseUrl: ORIGIN, timeoutMs: 8_000, fetchImpl: guardedFetch });

@@ -248,7 +248,7 @@ export class CodexAppServerClient {
     await rpc.request(
       "initialize",
       {
-        clientInfo: { name: "qq-cli-bridge", version: "0.1.1" },
+        clientInfo: { name: "qq-cli-bridge", version: "0.1.2" },
         capabilities: null,
       },
       this.initTimeoutMs,

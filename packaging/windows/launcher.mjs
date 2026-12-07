@@ -231,6 +231,36 @@ function checkAgent(kind) {
   return { installed: true, loggedIn };
 }
 
+async function checkPinterest({ live }) {
+  console.log(`
+${c.bold("Checking Pinterest image search (default provider)")}`);
+  let mod;
+  try {
+    mod = await import(pathToFileURL(path.join(appDir, "dist", "media", "providers", "pinterest.js")).href);
+  } catch {
+    warn("Pinterest provider module missing. DDGS will be used instead.");
+    return false;
+  }
+  if (!mod.pinterestConfigured()) {
+    warn("Pinterest is off or its SDK is missing. DDGS will be used instead.");
+    return false;
+  }
+  ok("Pinterest SDK bundled and enabled.");
+  if (!live) return true;
+  try {
+    const provider = mod.tryCreatePinterestProvider();
+    const hits = await provider.search({ queries: ["cat"], pageSize: 8, maxQueries: 1, timeoutMs: 10_000 });
+    if (hits.length) {
+      ok(`Live Pinterest search returned ${hits.length} result(s).`);
+      return true;
+    }
+    warn("Live Pinterest search returned no results. DDGS fallback still works.");
+  } catch {
+    warn("Live Pinterest search failed (network blocked or Pinterest changed). DDGS fallback still works.");
+  }
+  return false;
+}
+
 function checkImages({ live }) {
   console.log(`\n${c.bold("Checking DDGS image search")}`);
   const py = process.env.QQBRIDGE_DDGS_PYTHON;
@@ -354,7 +384,11 @@ async function wizard() {
 
   // Step: images
   console.log(`\n${c.bold("Step 4/4 — Image search (optional)")}`);
-  checkImages({ live: await confirm("Run a live DDGS image search test?") });
+  {
+    const live = await confirm("Run a live image search test?");
+    await checkPinterest({ live });
+    checkImages({ live });
+  }
 
   saveLauncherState({ ...loadLauncherState(), backend: kind, setupCompletedAt: new Date().toISOString() });
   console.log(`\n${c.green(c.bold("Setup complete."))}`);
@@ -411,7 +445,11 @@ async function checkAll() {
     const r = await codexReady();
     r.ready ? ok("Restricted Codex verified.") : warn(`Restricted Codex not ready: ${r.reason}`);
   }
-  checkImages({ live: await confirm("\nRun a live DDGS image search test?", false) });
+  {
+    const live = await confirm("\nRun a live image search test?", false);
+    await checkPinterest({ live });
+    checkImages({ live });
+  }
 }
 
 async function menu() {
@@ -457,6 +495,7 @@ async function main() {
     (await qqConfigured()) ? ok("QQ Bot bound.") : warn("QQ Bot not bound.");
     checkAgent("claude");
     checkAgent("codex");
+    await checkPinterest({ live: process.argv.includes("--live") });
     checkImages({ live: process.argv.includes("--live") });
     return;
   }

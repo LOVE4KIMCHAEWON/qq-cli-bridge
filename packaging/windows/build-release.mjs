@@ -39,6 +39,13 @@ const PYTHON_VERSION = "3.12.10";
 // https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.spdx.json).
 const PYTHON_EMBED_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3";
 
+// Pinterest guest SDK, compiled from a pinned upstream commit. The manifest is
+// a SHA256 over "<sha256>  <path>" lines of src/**, package.json, tsconfig.json
+// (stable even if GitHub re-gzips the archive).
+const PINTEREST_SDK_REPO = "ReverserID/Pinterest-Unofficial-API";
+const PINTEREST_SDK_COMMIT = "941014d13d3479c3af5ce2d82cc8cf60e4ec2bca";
+const PINTEREST_SDK_MANIFEST_SHA256 = "7e260fed48459c1bf1d7535383c29a6f9f5cdab06bcfcff17381bef212f8976c";
+
 const NAME = "qq-cli-bridge-windows-x64";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
@@ -194,6 +201,12 @@ async function main() {
   fs.rmSync(path.join(appDir, "package-lock.json"));
   fs.rmSync(path.join(appDir, "node_modules", ".package-lock.json"), { force: true });
 
+  step(`Pinterest SDK (${PINTEREST_SDK_REPO}@${PINTEREST_SDK_COMMIT.slice(0, 7)}, compiled)`);
+  buildPinterestSdk(appDir, await download(
+    `https://codeload.github.com/${PINTEREST_SDK_REPO}/tar.gz/${PINTEREST_SDK_COMMIT}`,
+    path.join(cacheDir, `pinterest-unofficial-${PINTEREST_SDK_COMMIT}.tar.gz`),
+  ));
+
   step("Copy launcher, helper scripts, docs and templates");
   fs.mkdirSync(path.join(appDir, "scripts"), { recursive: true });
   fs.copyFileSync(path.join(root, "scripts", "ddgs_images.py"), path.join(appDir, "scripts", "ddgs_images.py"));
@@ -214,6 +227,7 @@ async function main() {
       `qq-cli-bridge ${pkg.version} (windows-x64 portable)`,
       `Node.js ${NODE_VERSION}`,
       `Python ${PYTHON_VERSION} (embeddable) with ddgs`,
+      `pinterest-unofficial ${PINTEREST_SDK_COMMIT} (compiled)`,
       `Built ${new Date().toISOString()}`,
       "",
     ].join("\r\n"),
@@ -232,6 +246,81 @@ async function main() {
   const size = (fs.statSync(zipPath).size / 1024 / 1024).toFixed(1);
   console.log(`\n    ${path.relative(root, zipPath)}  (${size} MB)`);
   console.log(`    SHA256 ${hash}`);
+}
+
+function sourceManifest(dir) {
+  const files = [...walk(path.join(dir, "src")), path.join(dir, "package.json"), path.join(dir, "tsconfig.json")];
+  const lines = files
+    .map((f) => path.relative(dir, f).replace(/\\/g, "/"))
+    .sort()
+    .map((r) => `${sha256File(path.join(dir, r))}  ${r}`);
+  return crypto.createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+
+const PINTEREST_SDK_LICENSE = `pinterest-unofficial (https://github.com/${PINTEREST_SDK_REPO})
+Commit ${PINTEREST_SDK_COMMIT}
+
+The upstream package declares "license": "MIT" in its package.json. Upstream
+ships no separate LICENSE file or copyright line, so the MIT terms are
+reproduced here with attribution to the upstream author.
+
+Unofficial SDK, not affiliated with or endorsed by Pinterest, Inc. Use it in
+line with Pinterest's Terms of Service.
+
+MIT License
+
+Copyright (c) ReverserID (upstream author of Pinterest-Unofficial-API)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`;
+
+function buildPinterestSdk(appDir, tarball) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "qqb-pin-"));
+  try {
+    run(TAR, ["-xzf", tarball, "-C", tmp]);
+    const src = path.join(tmp, fs.readdirSync(tmp).find((d) => d.startsWith("Pinterest-Unofficial-API-")) ?? "");
+    const manifest = sourceManifest(src);
+    if (manifest !== PINTEREST_SDK_MANIFEST_SHA256) throw new Error(`Pinterest SDK source manifest mismatch: ${manifest}`);
+    console.log("    source manifest OK");
+    const out = path.join(appDir, "vendor", "pinterest-unofficial");
+    run(process.execPath, [
+      path.join(root, "node_modules", "typescript", "bin", "tsc"),
+      "-p", path.join(src, "tsconfig.json"),
+      "--outDir", path.join(out, "dist"),
+      "--declaration", "false", "--declarationMap", "false", "--sourceMap", "false",
+      "--typeRoots", path.join(root, "node_modules", "@types"), "--types", "node",
+    ]);
+    const up = JSON.parse(fs.readFileSync(path.join(src, "package.json"), "utf8"));
+    fs.writeFileSync(path.join(out, "package.json"), JSON.stringify({
+      name: up.name, version: up.version, description: up.description, license: up.license,
+      type: "module", main: "dist/index.js",
+      repository: `https://github.com/${PINTEREST_SDK_REPO}`, gitHead: PINTEREST_SDK_COMMIT,
+    }, null, 2) + "\n");
+    fs.writeFileSync(path.join(out, "LICENSE"), PINTEREST_SDK_LICENSE.replace(/\r?\n/g, "\r\n"));
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e",
+      `const m = await import(${JSON.stringify(new URL(`file:///${path.join(out, "dist", "index.js").replace(/\\/g, "/")}`).href)}); if (typeof m.PinterestClient !== "function") process.exit(2); console.log("PinterestClient OK");`,
+    ], { encoding: "utf8" });
+    if (probe.status !== 0) throw new Error(`Bundled Pinterest SDK does not load:\n${probe.stderr}`);
+    console.log(`    ${probe.stdout.trim()}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 function readLicenseFiles(dir) {
@@ -256,6 +345,9 @@ function writeNotices(appDir, sitePackages) {
   parts.push(`Node.js ${NODE_VERSION} (runtime/node)\r\n\r\n${fs.readFileSync(path.join(stage, "runtime", "node", "LICENSE"), "utf8").trim()}`);
   const pyLicense = path.join(stage, "runtime", "python", "LICENSE.txt");
   if (fs.existsSync(pyLicense)) parts.push(`Python ${PYTHON_VERSION} (runtime/python)\r\n\r\n${fs.readFileSync(pyLicense, "utf8").trim()}`);
+
+  const pinLicense = path.join(appDir, "vendor", "pinterest-unofficial", "LICENSE");
+  if (fs.existsSync(pinLicense)) parts.push(`vendor: pinterest-unofficial (app/vendor/pinterest-unofficial) — MIT\r\n\r\n${fs.readFileSync(pinLicense, "utf8").trim()}`);
 
   const nm = path.join(appDir, "node_modules");
   const pkgDirs = [];

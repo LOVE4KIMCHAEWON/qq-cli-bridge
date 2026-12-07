@@ -115,3 +115,25 @@ describe("Pinterest guest provider", () => {
     assert.equal(calls, 12);
   });
 });
+
+describe("Pinterest defaults", () => {
+  it("is enabled by default and uses the env or bundled SDK path; explicit opt-outs win", async () => {
+    const { resolvePinterestConfig, bundledPinterestSdkPath, pinterestConfigured } = await import("../src/media/providers/pinterest.js");
+    const saved = process.env.QQBRIDGE_PINTEREST_SDK_PATH;
+    try {
+      delete process.env.QQBRIDGE_PINTEREST_SDK_PATH;
+      assert.deepEqual(resolvePinterestConfig(), { enabled: true, authorized: true, sdkPath: bundledPinterestSdkPath() });
+      assert.match(bundledPinterestSdkPath().replace(/\\/g, "/"), /\/vendor\/pinterest-unofficial\/dist\/index\.js$/);
+      process.env.QQBRIDGE_PINTEREST_SDK_PATH = "C:/sdk/dist/index.js";
+      assert.equal(resolvePinterestConfig({}).sdkPath, "C:/sdk/dist/index.js");
+      assert.equal(resolvePinterestConfig({ sdkPath: "D:/own/index.js" }).sdkPath, "D:/own/index.js");
+      assert.equal(resolvePinterestConfig({ enabled: false }).enabled, false);
+      assert.equal(pinterestConfigured({ enabled: false, authorized: true, sdkPath: import.meta.filename }), false);
+      assert.equal(pinterestConfigured({ authorized: false }), false);
+      // A missing SDK file keeps Pinterest off (DDGS stays the provider).
+      assert.equal(pinterestConfigured({ sdkPath: "C:/definitely/missing/index.js" }), false);
+    } finally {
+      if (saved === undefined) delete process.env.QQBRIDGE_PINTEREST_SDK_PATH; else process.env.QQBRIDGE_PINTEREST_SDK_PATH = saved;
+    }
+  });
+});

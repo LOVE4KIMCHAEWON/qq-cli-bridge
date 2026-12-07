@@ -21,7 +21,8 @@ Bridge-owned media path for finding **existing** publicly licensed images and se
 
 | Provider | Status | Notes |
 |----------|--------|-------|
-| **DDGS** | **Primary (default)** | Free DuckDuckGo image search via Python `ddgs` + `scripts/ddgs_images.py`. No API key. Install: `pip install -r requirements-images.txt`. |
+| **Pinterest** | **Primary (default)** | Guest search through the unofficial `pinterest-unofficial` SDK (bundled in the Windows release under `app/vendor/`). No account or API key. Falls back to DDGS when it fails or the SDK is missing. Turn off with `bridge.images.pinterest.enabled: false`. |
+| **DDGS** | **Fallback** | Free DuckDuckGo image search via Python `ddgs` + `scripts/ddgs_images.py`. No API key. Install: `pip install -r requirements-images.txt`. |
 | **SearXNG** | **Secondary** | JSON `/search?categories=images&format=json` against **your** instance. No hardcoded public host — set `bridge.images.searxng.baseUrl` or `SEARXNG_BASE_URL`. Skipped when unset. |
 | **Duitang (堆糖)** | **Tertiary** | Undocumented site JSON. Strong Chinese fandom relevance. Configure `duitang.enabled` + `deliveryMode`. Not an official open API. |
 | **Openverse** | **Last-resort CC** | Queried only if earlier providers lack usable hits. Aggregates CC/public-domain works. |

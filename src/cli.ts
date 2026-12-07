@@ -28,7 +28,7 @@ const program = new Command();
 program
   .name("qqbridge")
   .description("Bridge Tencent QQ Bot to AI CLI agents (Gemini, Codex, Claude, Cursor Agent, custom)")
-  .version("0.1.1");
+  .version("0.1.2");
 
 program
   .command("setup")
