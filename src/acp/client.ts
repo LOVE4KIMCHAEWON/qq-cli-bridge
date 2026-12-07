@@ -177,7 +177,7 @@ export class CursorAcpClient {
           terminal: false,
           _meta: { parameterizedModelPicker: true },
         },
-        clientInfo: { name: "qq-cli-bridge", version: "0.1.0" },
+        clientInfo: { name: "qq-cli-bridge", version: "0.1.1" },
       },
       this.initTimeoutMs,
     );

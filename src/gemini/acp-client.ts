@@ -158,7 +158,7 @@ export class GeminiAcpClient {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
         },
-        clientInfo: { name: "qq-cli-bridge", version: "0.1.0" },
+        clientInfo: { name: "qq-cli-bridge", version: "0.1.1" },
       },
       this.initTimeoutMs,
     );

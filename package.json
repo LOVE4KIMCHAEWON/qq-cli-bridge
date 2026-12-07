@@ -1,6 +1,6 @@
 {
   "name": "qq-cli-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Chat-only bridge between the official Tencent QQ Bot API and AI CLI backends (Claude Code, restricted Codex App Server)",
   "license": "MIT",

@@ -4,7 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may break).
 
-## [0.1.0] - Unreleased
+## [0.1.1] - 2026-12-07
+
+Reliability release. The portable Windows ZIP still works out of the box:
+DDGS image search is bundled and needs no API key.
+
+### Changed
+
+- Image search pipeline:
+  - provider routing and per-conversation provider preferences
+  - DDGS result replenishment when results are filtered out
+  - time and place qualifiers (e.g. "最近", "在…拍") and multi-person / duo requests
+  - an image blacklist, a per-conversation image lock and better relevance scoring
+  - replies no longer claim an image was sent when delivery failed
+- Group chats: better recent-context tracking and a reply budget.
+- Codex App Server: more robust reply handling.
+
+### Added
+
+- Optional Pinterest guest provider. It is **off by default** and not bundled;
+  it needs Pinterest authorization and an operator-installed SDK
+  (see README → Image search).
+
+## [0.1.0] - 2026-11-18
 
 First public release. Windows-only, Chat-only.
 
