@@ -48,10 +48,10 @@ const ConfigSchema = z.object({
       .object({
         enabled: z.boolean().optional(),
         provider: z
-          .enum(["ddgs", "searxng", "duitang", "openverse", "pexels"])
+          .enum(["ddgs", "pinterest", "searxng", "duitang", "openverse", "pexels"])
           .optional(),
         providerPriority: z
-          .array(z.enum(["ddgs", "searxng", "duitang", "openverse", "pexels"]))
+          .array(z.enum(["ddgs", "pinterest", "searxng", "duitang", "openverse", "pexels"]))
           .optional(),
         /** Legacy multi-provider fill. Default false = DDGS-only ordinary search. */
         autoFallback: z.boolean().optional(),
@@ -67,6 +67,11 @@ const ConfigSchema = z.object({
         openverseClientId: z.string().optional(),
         openverseClientSecret: z.string().optional(),
         pexelsApiKey: z.string().optional(),
+        pinterest: z.object({
+          enabled: z.boolean().optional(),
+          authorized: z.boolean().optional(),
+          sdkPath: z.string().optional(),
+        }).optional(),
         ddgs: z
           .object({
             enabled: z.boolean().optional(),
@@ -181,7 +186,7 @@ export function defaultConfig(): AppConfig {
         minWidth: 200,
         minHeight: 200,
         rateLimitPerMinute: 12,
-        maxImagesPerRequest: 3,
+        maxImagesPerRequest: 5,
         ddgs: {
           enabled: true,
         },

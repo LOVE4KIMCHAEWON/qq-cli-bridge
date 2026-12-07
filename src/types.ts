@@ -42,6 +42,7 @@ export interface AgentTurnHooks {
   onSpawn?: () => void;
   /** Called for each final/error emission; return ordinal count. */
   onFinal?: () => number;
+  onReplyMessages?: (messages: string[]) => void;
 }
 
 /** Per-turn options (e.g. conversation-scoped model). */
@@ -68,6 +69,9 @@ export interface AgentAdapter {
     hooks?: AgentTurnHooks,
     turn?: AgentTurnOptions,
   ): Promise<string>;
+  /** Short, ephemeral restricted Codex reply. No conversation-thread or archive writes. */
+  sendQqAside?(prompt: string, opts: { modelId?: string; timeoutMs: number }): Promise<string | undefined>;
+  decideImageProvider?(prompt: string, opts: { modelId?: string; timeoutMs: number }): Promise<string | undefined>;
   onOutput(callback: (output: AgentOutput) => void): void;
   stop(): Promise<void>;
   getSessionId(): string | undefined;

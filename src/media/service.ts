@@ -1,6 +1,5 @@
 import { log } from "../util/logger.js";
 import {
-  formatChatImageFollowUp,
   formatDuitangLinkCaption,
   formatInternalImageAttribution,
 } from "./attribution.js";
@@ -12,7 +11,11 @@ import {
   isRetryableImageDownloadError,
 } from "./download.js";
 import { isDeadImage, rememberDeadImage } from "./dead-urls.js";
+import { createDdgsSearchBudget, DdgsReplenishment, type DdgsSearchBudget } from "./ddgs-replenishment.js";
 import { normalizeImageSearchQuery } from "./entities.js";
+import { canDiscloseUnverifiedRecency } from "./image-qualifiers.js";
+import { hashImageBytes, isImageBlacklisted } from "./image-blacklist.js";
+import { DdgsImageProvider } from "./providers/ddgs.js";
 import {
   buildDuitangQueries,
   buildImageProviderRegistry,
@@ -22,7 +25,12 @@ import {
   type ImageSearchProvider,
 } from "./providers/index.js";
 import { SlidingWindowRateLimiter } from "./rate-limit.js";
-import { recentlySentIds, rememberSentImage } from "./recent-sent.js";
+import {
+  normalizeSentImageUrl,
+  recentlySentIds,
+  recentlySentUrls,
+  rememberSentImage,
+} from "./recent-sent.js";
 import { assessImageRelevance, listRelevantImages } from "./relevance.js";
 import {
   DEFAULT_IMAGE_MEDIA_CONFIG,
@@ -32,19 +40,15 @@ import {
   type ImageProviderId,
   type ImageSearchHit,
 } from "./types.js";
-import { expandWebImageQueries } from "./entities.js";
-
 export interface ImageFindImageResult {
   ok: true;
   delivery: "image";
   hit: ImageSearchHit;
   downloaded: DownloadedImage;
-  /** Short conversational QQ text sent AFTER the image (not as image caption). */
-  chatReply: string;
+  contentSha256: string;
+  captureTimeUnverified?: boolean;
   /** Internal credit for Bridge actions / logs. */
   attribution: string;
-  /** @deprecated alias of chatReply */
-  caption: string;
 }
 
 export interface ImageFindLinkResult {
@@ -52,6 +56,7 @@ export interface ImageFindLinkResult {
   delivery: "link";
   hit: ImageSearchHit;
   caption: string;
+  captureTimeUnverified?: boolean;
   attribution: string;
 }
 
@@ -64,6 +69,28 @@ export interface ImageFindFailure {
 }
 
 export type ImageFindOutcome = ImageFindResult | ImageFindFailure;
+
+/** Shared by searches and replacement attempts for one inbound QQ request. */
+export interface ImageSearchContext {
+  sessionKey?: string;
+  requestId?: string;
+  ddgsBudget?: DdgsSearchBudget;
+  searchIndex?: number;
+  deadline?: number;
+  pinterestDeadline?: number;
+  pinterestSearches?: number;
+  pinterestAttempts?: number;
+  pinterestTriedUrls?: Set<string>;
+  switchedToDdgs?: boolean;
+}
+
+interface ImageFindOptions {
+  preferDifferent?: boolean;
+  provider?: ImageProviderId;
+  /** Only a non-strict Pinterest selection may fall back to DDGS. */
+  fallbackToDdgs?: boolean;
+  context?: ImageSearchContext;
+}
 
 function prefersChineseFandom(normalized: {
   subject: string;
@@ -99,6 +126,7 @@ export class ImageMediaService {
       | "duitang"
       | "ddgs"
       | "searxng"
+      | "pinterest"
       | "providerPriority"
       | "autoFallback"
     >;
@@ -109,6 +137,7 @@ export class ImageMediaService {
   private readonly availableProviders: ImageSearchProvider[];
   /** Ordinary-search order (default: DDGS only). */
   private readonly providers: ImageSearchProvider[];
+  private readonly ddgsReplenishment = new DdgsReplenishment();
   private forceProvider?: ImageProviderId;
 
   constructor(
@@ -137,6 +166,7 @@ export class ImageMediaService {
       duitangEnabled: !!this.cfg.duitang?.enabled,
       ddgsEnabled,
       ddgsPythonPath: this.cfg.ddgs?.pythonPath,
+      pinterest: this.cfg.pinterest,
       searxngBaseUrl:
         this.cfg.searxng?.enabled === false
           ? undefined
@@ -167,6 +197,18 @@ export class ImageMediaService {
     return this.cfg.enabled !== false;
   }
 
+  hasProvider(id: string): boolean {
+    return this.availableProviders.some((provider) => provider.id === id && provider.available !== false);
+  }
+
+  get pinterestRoutingEnabled(): boolean {
+    return this.availableProviders.some((provider) => provider.id === "pinterest");
+  }
+
+  get legacyDefaultProvider(): ImageProviderId | undefined {
+    return this.providers.find((provider) => provider.available !== false)?.id as ImageProviderId | undefined;
+  }
+
   private duitangDeliveryMode(): DuitangDeliveryMode {
     return this.cfg.duitang?.deliveryMode === "image" ? "image" : "link";
   }
@@ -174,21 +216,20 @@ export class ImageMediaService {
   async findAndDownloadMany(
     query: string,
     conversationId: string,
-    opts: {
-      preferDifferent?: boolean;
-      count?: number;
-      provider?: ImageProviderId;
-    } = {},
+    opts: ImageFindOptions & { count?: number } = {},
   ): Promise<ImageFindOutcome[]> {
     const n = Math.min(
       Math.max(1, opts.count ?? 1),
       this.cfg.maxImagesPerRequest,
     );
     const out: ImageFindOutcome[] = [];
+    const context = opts.context ?? {};
     for (let i = 0; i < n; i++) {
       const one = await this.findAndDownload(query, conversationId, {
         preferDifferent: opts.preferDifferent || i > 0,
         provider: opts.provider,
+        fallbackToDdgs: opts.fallbackToDdgs,
+        context,
       });
       out.push(one);
       if (!one.ok) break;
@@ -199,7 +240,7 @@ export class ImageMediaService {
   async findAndDownload(
     query: string,
     conversationId: string,
-    opts: { preferDifferent?: boolean; provider?: ImageProviderId } = {},
+    opts: ImageFindOptions = {},
   ): Promise<ImageFindOutcome> {
     if (!this.enabled) {
       return { ok: false, error: "图片搜索未启用。" };
@@ -212,32 +253,129 @@ export class ImageMediaService {
       return { ok: false, error: "搜图太频繁了，稍后再试。" };
     }
 
+    const context = opts.context ?? {};
     const started = Date.now();
-    const deadline = started + this.cfg.totalTimeoutMs;
+    const deadline = context.deadline = Math.min(context.deadline ?? Infinity, started + this.cfg.totalTimeoutMs);
+    const pin = opts.provider || this.forceProvider;
+    const primary = pin ?? (this.hasProvider("pinterest") ? "pinterest" : undefined);
+    const mayFallback = primary === "pinterest" && (!pin || opts.fallbackToDdgs === true) && this.hasProvider("ddgs");
+    if (mayFallback && (context.switchedToDdgs || !this.hasProvider("pinterest"))) {
+      context.switchedToDdgs = true;
+      return this.findWithProvider(normalized, conversationId, opts, "ddgs", context, deadline);
+    }
+    if (pin && !this.hasProvider(pin)) return { ok: false, error: `图源 ${pin} 当前不可用。` };
+    const primaryDeadline = mayFallback
+      ? (context.pinterestDeadline ??= started + Math.min(this.cfg.searchTimeoutMs, Math.floor((deadline - started) / 2)))
+      : deadline;
+    const outcome = await this.findWithProvider(normalized, conversationId, opts, primary, context, primaryDeadline);
+    if (outcome.ok || !mayFallback || Date.now() >= deadline) return outcome;
+    context.switchedToDdgs = true;
+    log.info("media:provider_fallback", { from: "pinterest", to: "ddgs", requestId: context.requestId, budgetLeftMs: deadline - Date.now() });
+    return this.findWithProvider(normalized, conversationId, opts, "ddgs", context, deadline);
+  }
+
+  private async findWithProvider(
+    normalized: ReturnType<typeof normalizeImageSearchQuery>,
+    conversationId: string,
+    opts: ImageFindOptions,
+    pin: ImageProviderId | undefined,
+    context: ImageSearchContext,
+    deadline: number,
+  ): Promise<ImageFindOutcome> {
+    const captureTimeUnverified = canDiscloseUnverifiedRecency(normalized.qualifiers) || undefined;
+    const started = Date.now();
     const remaining = () => Math.max(0, deadline - Date.now());
     const timedOut = () => Date.now() >= deadline;
 
     const exclude = recentlySentIds(conversationId);
+    const excludeUrls = recentlySentUrls(conversationId);
+    for (const url of context.pinterestTriedUrls ?? []) excludeUrls.add(url);
     // Only deepen the pool when the user asked for a different image — not merely
     // because this conversation previously sent unrelated subjects.
     const wantDifferent = !!opts.preferDifferent;
     const linkOnlyDuitang =
       !!this.cfg.duitang?.enabled && this.duitangDeliveryMode() === "link";
+    const pinterest = pin === "pinterest";
+    const canTryPinterestDownload = () => !pinterest || (context.pinterestAttempts ?? 0) < this.cfg.maxDownloadAttempts;
+    const download = (hit: ImageSearchHit, timeoutMs: number) => {
+      if (pinterest) {
+        context.pinterestAttempts = (context.pinterestAttempts ?? 0) + 1;
+        (context.pinterestTriedUrls ??= new Set()).add(normalizeSentImageUrl(hit.url));
+      }
+      return this.downloadCandidate(hit, timeoutMs);
+    };
+    const retrieve = (page: number, queryOffset?: number): Promise<ImageSearchHit[]> => {
+      if (pinterest) {
+        if ((context.pinterestSearches ?? 0) >= 3 || timedOut()) return Promise.resolve([]);
+        context.pinterestSearches = (context.pinterestSearches ?? 0) + 1;
+      }
+      return this.searchHits(normalized, { page, queryOffset, provider: pin, timeoutMs: Math.min(this.cfg.searchTimeoutMs, remaining()) });
+    };
 
     try {
-      const pin = opts.provider || this.forceProvider;
+      const requiredKey =
+        normalized.requiredEntities?.map((e) => e.id).join("+") ||
+        normalized.entity?.id ||
+        "raw";
       const cacheId = cacheKey(
         pin || this.cfg.provider,
-        `${normalized.entity?.id ?? "raw"}:${normalized.searchQueries.join("|")}:dt${this.cfg.duitang?.enabled ? 1 : 0}:dd${this.cfg.ddgs?.enabled !== false ? 1 : 0}`,
+        `${requiredKey}:${normalized.photoType ?? "u"}:${normalized.searchQueries.join("|")}:dt${this.cfg.duitang?.enabled ? 1 : 0}:dd${this.cfg.ddgs?.enabled !== false ? 1 : 0}`,
       );
+      const ddgs = pin === "ddgs" ? this.availableProviders.find((p) => p.id === "ddgs") :
+        !pin && this.providers.length === 1 ? this.providers[0] : undefined;
+      if (ddgs instanceof DdgsImageProvider) {
+        const duo = normalized.photoType === "duo";
+        context.ddgsBudget ??= createDdgsSearchBudget(
+          deadline, duo, this.cfg.searchTimeoutMs, this.cfg.maxDownloadAttempts,
+        );
+        if (context.searchIndex === undefined && context.pinterestAttempts) {
+          // Pinterest can consume ordinary attempts. Reserve the DDGS replenisher's
+          // existing extra hash-check allowance for the fallback stage.
+          context.ddgsBudget.downloadsLeft -= context.pinterestAttempts;
+        }
+        const searchIndex = context.searchIndex = (context.searchIndex ?? 0) + 1;
+        const found = await this.ddgsReplenishment.find({
+          provider: ddgs,
+          cacheId,
+          sessionId: context.sessionKey ?? conversationId,
+          requestId: context.requestId,
+          searchIndex,
+          queries: normalized.searchQueries,
+          relevance: { ...normalized, minWidth: this.cfg.minWidth, minHeight: this.cfg.minHeight },
+          recentIds: exclude,
+          recentUrls: excludeUrls,
+          duo,
+          budget: context.ddgsBudget,
+          download: (hit, remainingMs) => this.downloadCandidate(hit, remainingMs),
+        });
+        if (found.result) {
+          const { hit } = found.result;
+          // Reserve the selected hit for this request's subsequent batch slots.
+          rememberSentImage(conversationId, hit.id, hit.url);
+          return {
+            ...found.result, ok: true, delivery: "image", captureTimeUnverified,
+            attribution: formatInternalImageAttribution(hit),
+          };
+        }
+        if (found.blacklistSkips || found.metadataRelevant) return { ok: false, error: "这次没找到其他合适的图片。" };
+        if (found.reason === "deadline" || found.reason === "provider_timeout") {
+          return { ok: false, error: "搜图超时了，稍后再试。" };
+        }
+        const { setting, time } = normalized.qualifiers ?? {};
+        if (setting && captureTimeUnverified) return {
+          ok: false, error: `这次没找到来源信息足以支持「${setting}」的合适照片。`,
+        };
+        if (setting || time) return {
+          ok: false,
+          error: `暂时没找到来源信息足以支持「${[setting, time].filter(Boolean).join("、")}」的照片。${time ? "也无法核实拍摄时间。" : ""}`,
+        };
+        return { ok: false, error: "这次没找到其他合适的图片。" };
+      }
+      if (timedOut()) return { ok: false, error: "搜图超时了，稍后再试。" };
       let hits = getCachedHits(cacheId);
       const searchStarted = Date.now();
       if (!hits) {
-        hits = await this.searchHits(normalized, {
-          page: 1,
-          timeoutMs: Math.min(this.cfg.searchTimeoutMs, remaining()),
-          provider: pin,
-        });
+        hits = await retrieve(1);
         if (timedOut()) {
           return {
             ok: false,
@@ -247,30 +385,45 @@ export class ImageMediaService {
         setCachedHits(cacheId, hits);
       }
 
-      // Deepen only on explicit “再来一张 / 其他的” — and only if page-1 pool is thin
-      // after excluding already-sent + dead URLs.
+      const pickBase = {
+        ...normalized,
+        minWidth: this.cfg.minWidth,
+        minHeight: this.cfg.minHeight,
+        excludeUrls,
+        normalizeUrl: normalizeSentImageUrl,
+      };
+
+      const mergeHits = (extra: ImageSearchHit[]) => {
+        const seenId = new Set(hits.map((h) => h.id));
+        const seenUrl = new Set(
+          hits.map((h) => normalizeSentImageUrl(h.url)).filter(Boolean),
+        );
+        for (const h of extra) {
+          if (seenId.has(h.id)) continue;
+          const uk = normalizeSentImageUrl(h.url);
+          if (uk && seenUrl.has(uk)) continue;
+          seenId.add(h.id);
+          if (uk) seenUrl.add(uk);
+          hits.push(h);
+        }
+      };
+
+      // Deepen / refresh on “换一张” when the remaining valid pool is thin.
       if (wantDifferent && !timedOut()) {
         const usableNow = listRelevantImages(hits, {
-          subject: normalized.subject,
-          entity: normalized.entity,
-          requireStrongEvidence: normalized.requireStrongEvidence,
-          minWidth: this.cfg.minWidth,
-          minHeight: this.cfg.minHeight,
+          ...pickBase,
           excludeIds: exclude,
         }).filter((p) => {
           if (p.hit.provider === "duitang" && linkOnlyDuitang) return true;
           return !isDeadImage({ id: p.hit.id, url: p.hit.url });
         });
         if (usableNow.length < 3) {
-          const more = await this.searchHits(normalized, {
-            page: 2,
-            timeoutMs: Math.min(this.cfg.searchTimeoutMs, remaining()),
-            provider: pin,
-          });
-          const seen = new Set(hits.map((h) => h.id));
-          for (const h of more) {
-            if (!seen.has(h.id)) hits.push(h);
-          }
+          const more = await retrieve(2, Math.min(
+              1 + (exclude.size % Math.max(1, normalized.searchQueries.length - 1)),
+              Math.max(0, normalized.searchQueries.length - 1),
+            ));
+          mergeHits(more);
+          if (hits.length) setCachedHits(cacheId, hits);
         }
       }
 
@@ -284,6 +437,7 @@ export class ImageMediaService {
         pin
           ? [pin]
           : enabledProviderIds({
+              pinterest: this.cfg.pinterest,
               pexelsApiKey: this.cfg.pexelsApiKey,
               duitang: this.cfg.duitang,
               ddgs: this.cfg.ddgs,
@@ -309,13 +463,7 @@ export class ImageMediaService {
           : null,
       });
 
-      const pickOpts = {
-        subject: normalized.subject,
-        entity: normalized.entity,
-        requireStrongEvidence: normalized.requireStrongEvidence,
-        minWidth: this.cfg.minWidth,
-        minHeight: this.cfg.minHeight,
-      };
+      const pickOpts = pickBase;
 
       const allRelevant = listRelevantImages(hits, pickOpts);
       let ranked = listRelevantImages(hits, {
@@ -326,17 +474,66 @@ export class ImageMediaService {
         return !isDeadImage({ id: p.hit.id, url: p.hit.url });
       });
 
-      if (!ranked.length && exclude.size && !wantDifferent) {
+      const canRefreshQueries =
+        pinterest || normalized.searchQueries.length > 1 ||
+        (normalized.requiredEntities?.length ?? 0) >= 2 ||
+        (normalized.requiredNameParts?.length ?? 0) >= 2 ||
+        normalized.photoType === "duo";
+
+      const refreshAndRerank = async (queryOffset: number) => {
+        if (timedOut() || !canRefreshQueries) return;
+        const refreshed = await retrieve(1, queryOffset);
+        mergeHits(refreshed);
+        if (hits.length) setCachedHits(cacheId, hits);
+        ranked = listRelevantImages(hits, {
+          ...pickOpts,
+          excludeIds: exclude,
+        }).filter((p) => {
+          if (p.hit.provider === "duitang" && linkOnlyDuitang) return true;
+          return !isDeadImage({ id: p.hit.id, url: p.hit.url });
+        });
+        log.info("media:candidate_refresh", {
+          requiredEntities:
+            normalized.requiredEntities?.map((e) => e.id) ?? null,
+          queryOffset,
+          rawHits: hits.length,
+          rankedAfterExclude: ranked.length,
+          excludedSent: exclude.size,
+        });
+      };
+
+      // One bounded refresh when follow-up still has nothing valid left.
+      if (!ranked.length && (wantDifferent || pinterest)) {
+        await refreshAndRerank(
+          Math.min(1, Math.max(0, normalized.searchQueries.length - 1)),
+        );
+      }
+
+      if (!pinterest && !ranked.length && exclude.size && !wantDifferent) {
         ranked = listRelevantImages(hits, pickOpts).filter((p) => {
           if (p.hit.provider === "duitang" && linkOnlyDuitang) return true;
           return !isDeadImage({ id: p.hit.id, url: p.hit.url });
         });
       }
 
+      log.info("media:candidate_pipeline", {
+        entityId: normalized.entity?.id ?? null,
+        requiredEntities:
+          normalized.requiredEntities?.map((e) => e.id) ?? null,
+        photoType: normalized.photoType ?? null,
+        rawHits: hits.length,
+        relevant: allRelevant.length,
+        rankedAfterExclude: ranked.length,
+        excludedSent: exclude.size,
+        preferDifferent: wantDifferent,
+      });
+
       if (!ranked.length) {
         if (allRelevant.length > 0) {
           log.info("media:no_other_usable", {
             entityId: normalized.entity?.id ?? null,
+            requiredEntities:
+              normalized.requiredEntities?.map((e) => e.id) ?? null,
             relevant: allRelevant.length,
             excludedSent: exclude.size,
           });
@@ -348,53 +545,67 @@ export class ImageMediaService {
           };
         }
         const rejectSamples = hits.slice(0, 8).map((h) => {
-          const a = assessImageRelevance(h, {
-            subject: normalized.subject,
-            entity: normalized.entity,
-            requireStrongEvidence: normalized.requireStrongEvidence,
-          });
+          const a = assessImageRelevance(h, normalized);
           return {
             provider: h.provider,
             strong: a.strong,
             topical: a.topical,
-            reasons: a.reasons.slice(0, 4),
+            reasons: a.reasons.slice(0, 6),
           };
         });
         log.info("media:relevance_reject", {
           entityId: normalized.entity?.id ?? null,
+          requiredEntities:
+            normalized.requiredEntities?.map((e) => e.id) ?? null,
           originalQuery: normalized.subject.slice(0, 40),
           expandedQuery: normalized.searchQueries[0]?.slice(0, 80) ?? null,
           requireStrong: normalized.requireStrongEvidence,
           candidateCount: hits.length,
           validationResult: "all_rejected",
-          rejectionReason: normalized.requireStrongEvidence
-            ? "no_strong_identity_evidence"
-            : "no_topical_match",
+          rejectionReason:
+            normalized.qualifiers
+              ? "insufficient_qualified_evidence"
+              : (normalized.requiredEntities?.length ?? 0) >= 2
+              ? "incomplete_duo_evidence"
+              : normalized.requireStrongEvidence
+                ? "no_strong_identity_evidence"
+                : "no_topical_match",
           deliveryResult: "not_sent",
           rejectSamples,
         });
+        if (normalized.qualifiers) {
+          const { setting, time } = normalized.qualifiers;
+          const requested = [setting, time].filter(Boolean).join("、");
+          return {
+            ok: false,
+            error: `暂时没找到来源信息足以支持「${requested}」的照片。${time ? "也无法核实拍摄时间。" : ""}`,
+          };
+        }
         const tried = (
           pin
             ? [pin]
             : this.providers.map((p) => p.id)
         ).join("/");
+        const duoHint =
+          (normalized.requiredEntities?.length ?? 0) >= 2
+            ? "（双人图需要标题/标签同时出现两人名字，单人照不会发；不做脸部识别。）"
+            : "";
         return {
           ok: false,
           error: normalized.requireStrongEvidence
-            ? `用 ${tried} 搜了，但没找到能确认是「${normalized.displayName}」的图（只按标题/标签匹配，不做脸部识别）。这次不换成别的图源，也不随手发无关图。`
+            ? `用 ${tried} 搜了，但没找到能确认是「${normalized.displayName}」的图${duoHint}这次不换成别的图源，也不随手发无关图。`
             : `用 ${tried} 搜了，没找到和「${normalized.displayName}」对得上的图，这次不发了（不会改用其他图源）。`,
         };
       }
 
-      const maxAttempts = Math.min(
-        this.cfg.maxDownloadAttempts,
-        ranked.length,
-      );
+      const maxAttempts = this.cfg.maxDownloadAttempts;
+      const triedIds = new Set<string>();
       let lastError: unknown;
       let hardFails = 0;
+      let blocked = 0;
       const downloadStarted = Date.now();
 
-      for (let i = 0; i < maxAttempts; i++) {
+      for (let i = 0; i < ranked.length && i - blocked < maxAttempts && canTryPinterestDownload(); i++) {
         if (timedOut()) {
           log.warn("media:download_exhausted", {
             entityId: normalized.entity?.id ?? null,
@@ -407,7 +618,9 @@ export class ImageMediaService {
           });
           return {
             ok: false,
-            error: wantDifferent
+            error: blocked && !lastError
+              ? "这次没找到其他合适的图片。"
+              : wantDifferent
               ? `暂时没有其他「${normalized.displayName}」相关结果了（超时）。`
               : `搜图超时了，稍后再试。`,
           };
@@ -415,10 +628,11 @@ export class ImageMediaService {
 
         const picked = ranked[i]!;
         const hit = picked.hit;
+        triedIds.add(hit.id);
 
         // Duitang link-only: no CDN byte fetch / QQ redistrib.
         if (hit.provider === "duitang" && linkOnlyDuitang) {
-          rememberSentImage(conversationId, hit.id);
+          rememberSentImage(conversationId, hit.id, hit.url);
           const caption = formatDuitangLinkCaption(hit);
           const attribution = formatInternalImageAttribution(hit);
           log.info("media:image_ready", {
@@ -432,30 +646,26 @@ export class ImageMediaService {
             searchMs,
             totalMs: Date.now() - started,
           });
-          return { ok: true, delivery: "link", hit, caption, attribution };
+          return { ok: true, delivery: "link", hit, caption, attribution, captureTimeUnverified };
         }
 
         try {
-          assertNotLocalPath(hit.url);
-          const downloaded = await downloadImageSafely(hit.url, {
-            maxBytes: this.cfg.maxDownloadBytes,
-            timeoutMs: Math.min(this.cfg.downloadTimeoutMs, remaining()),
-            fetchImpl: this.fetchImpl,
-            resolveHost: this.resolveHost,
-          });
+          const candidate = await download(hit, remaining());
+          if (!candidate) {
+            blocked += 1;
+            continue;
+          }
+          const { downloaded, contentSha256 } = candidate;
 
-          rememberSentImage(conversationId, hit.id);
+          rememberSentImage(conversationId, hit.id, hit.url);
           const attribution = formatInternalImageAttribution(hit);
-          const chatReply = formatChatImageFollowUp(hit, {
-            preferDifferent: wantDifferent,
-          });
 
           log.info("media:image_ready", {
             provider: hit.provider,
             id: hit.id,
             source: hit.source ?? null,
             delivery: "image",
-            deliveryResult: "sent",
+            deliveryResult: "downloaded",
             originalQuery: normalized.subject.slice(0, 40),
             expandedQuery: normalized.searchQueries[0]?.slice(0, 80) ?? null,
             entityId: normalized.entity?.id ?? null,
@@ -479,9 +689,9 @@ export class ImageMediaService {
             delivery: "image",
             hit,
             downloaded,
-            chatReply,
+            contentSha256,
+            captureTimeUnverified,
             attribution,
-            caption: chatReply,
           };
         } catch (err) {
           lastError = err;
@@ -509,16 +719,76 @@ export class ImageMediaService {
             hardFails += 1;
           }
 
-          if (!retryable || i + 1 >= maxAttempts) {
-            break;
+        }
+      }
+
+      // Try unseen results after a follow-up or when blocked downloads depleted this pool.
+      if ((wantDifferent || blocked > 0 || pinterest) && !timedOut() && canRefreshQueries && canTryPinterestDownload()) {
+        await refreshAndRerank(
+          Math.min(
+            1 + (exclude.size % Math.max(1, normalized.searchQueries.length - 1)),
+            Math.max(0, normalized.searchQueries.length - 1),
+          ),
+        );
+        const retryPool = ranked.filter((p) => !triedIds.has(p.hit.id));
+        let attempts = 0;
+        for (const picked of retryPool) {
+          if (timedOut() || attempts >= maxAttempts || !canTryPinterestDownload()) break;
+          const hit = picked.hit;
+          triedIds.add(hit.id);
+          if (hit.provider === "duitang" && linkOnlyDuitang) {
+            rememberSentImage(conversationId, hit.id, hit.url);
+            const caption = formatDuitangLinkCaption(hit);
+            const attribution = formatInternalImageAttribution(hit);
+            return { ok: true, delivery: "link", hit, caption, attribution, captureTimeUnverified };
+          }
+          try {
+            const candidate = await download(hit, remaining());
+            if (!candidate) {
+              blocked += 1;
+              continue;
+            }
+            const { downloaded, contentSha256 } = candidate;
+            rememberSentImage(conversationId, hit.id, hit.url);
+            const attribution = formatInternalImageAttribution(hit);
+            log.info("media:image_ready", {
+              provider: hit.provider,
+              id: hit.id,
+              delivery: "image",
+              deliveryResult: "downloaded_after_refresh",
+              relevance: picked.assessment.score,
+            });
+            return {
+              ok: true,
+              delivery: "image",
+              hit,
+              downloaded,
+              contentSha256,
+              captureTimeUnverified,
+              attribution,
+            };
+          } catch (err) {
+            attempts += 1;
+            lastError = err;
+            if (
+              err instanceof ImageDownloadError &&
+              err.stage === "http" &&
+              (err.httpStatus === 404 || err.httpStatus === 410)
+            ) {
+              rememberDeadImage({ id: hit.id, url: hit.url });
+              hardFails += 1;
+            }
           }
         }
       }
 
       log.warn("media:download_exhausted", {
         entityId: normalized.entity?.id ?? null,
+        requiredEntities:
+          normalized.requiredEntities?.map((e) => e.id) ?? null,
         relevant: ranked.length,
-        attempted: maxAttempts,
+        attempted: triedIds.size,
+        blocked,
         hardFails,
         searchMs,
         downloadMs: Date.now() - downloadStarted,
@@ -535,7 +805,9 @@ export class ImageMediaService {
 
       return {
         ok: false,
-        error: wantDifferent
+        error: blocked > 0
+          ? "这次没找到其他合适的图片。"
+          : wantDifferent
           ? `暂时没有其他「${normalized.displayName}」相关结果了（链接失效或源站不可用）。`
           : `搜到相关图但下载失败（链接失效或源站不可用），这次发不出来。`,
       };
@@ -551,13 +823,35 @@ export class ImageMediaService {
     }
   }
 
+  private async downloadCandidate(hit: ImageSearchHit, remainingMs: number) {
+    assertNotLocalPath(hit.url);
+    const downloaded = await downloadImageSafely(hit.url, {
+      maxBytes: this.cfg.maxDownloadBytes,
+      timeoutMs: Math.min(this.cfg.downloadTimeoutMs, remainingMs),
+      fetchImpl: this.fetchImpl,
+      resolveHost: this.resolveHost,
+    });
+    const contentSha256 = hashImageBytes(downloaded.buffer);
+    if (isImageBlacklisted(contentSha256)) return undefined;
+    return { downloaded, contentSha256 };
+  }
+
   private async searchHits(
     normalized: ReturnType<typeof normalizeImageSearchQuery>,
-    opts: { page: number; timeoutMs: number; provider?: ImageProviderId },
+    opts: {
+      page: number;
+      timeoutMs: number;
+      provider?: ImageProviderId;
+      /** Rotate which expanded query is tried first (follow-up replenishment). */
+      queryOffset?: number;
+    },
   ): Promise<ImageSearchHit[]> {
     if (opts.timeoutMs < 500) return [];
     const person = normalized.entity?.kind === "person";
-    const webQueries = expandWebImageQueries(normalized.subject);
+    const duo =
+      (normalized.requiredEntities?.length ?? 0) >= 2 ||
+      (normalized.requiredNameParts?.length ?? 0) >= 2 ||
+      normalized.photoType === "duo";
     const pin = opts.provider || this.forceProvider;
     // Ordinary search: only priority list (default DDGS). Never soft-prefer Duitang
     // unless autoFallback is on and Duitang is already in the search set.
@@ -569,12 +863,12 @@ export class ImageMediaService {
       !pin &&
       this.providers.some((p) => p.id === "duitang");
     const duitangQueries =
-      this.cfg.duitang?.enabled &&
+      !normalized.qualifiers && this.cfg.duitang?.enabled &&
       (pin === "duitang" || this.providers.some((p) => p.id === "duitang"))
         ? buildDuitangQueries({
             subject: normalized.subject,
             aliases: normalized.entity?.aliases,
-            englishQueries: person ? normalized.searchQueries.slice(0, 2) : [],
+            englishQueries: person || duo ? normalized.searchQueries.slice(0, 2) : [],
           })
         : undefined;
 
@@ -590,22 +884,34 @@ export class ImageMediaService {
         return [];
       }
     } else {
-      providers = this.providers;
+      providers = this.providers.filter((provider) => provider.available !== false);
     }
 
+    // Refreshes must keep the qualified queries ahead of identity-only variants.
+    const offset = normalized.qualifiers || pin === "pinterest" ? 0 : Math.max(0, opts.queryOffset ?? 0);
+    const rotated =
+      offset > 0 && normalized.searchQueries.length > 1
+        ? [
+            ...normalized.searchQueries.slice(offset),
+            ...normalized.searchQueries.slice(0, offset),
+          ]
+        : normalized.searchQueries;
+
     return searchAcrossProviders(providers, {
-      queries: normalized.searchQueries,
-      preferSources: person ? ["wikimedia"] : undefined,
-      personQuery: person,
+      queries: rotated,
+      preferSources: person || duo ? ["wikimedia"] : undefined,
+      personQuery: person || duo,
       preferDuitang,
       duitangQueries,
-      ddgsQueries: webQueries,
-      searxngQueries: webQueries,
-      pageSize: 12,
+      // Use the same expanded list (incl. Hangul / duo cues) — do not re-expand
+      // the English subject alone (that dropped ship query diversity).
+      ddgsQueries: rotated,
+      searxngQueries: rotated,
+      pageSize: duo ? 16 : 12,
       page: opts.page,
       timeoutMs: opts.timeoutMs,
-      stopAfterHits: person ? 12 : 10,
-      maxQueries: person ? 2 : 1,
+      stopAfterHits: duo ? 24 : person ? 12 : 10,
+      maxQueries: duo ? 4 : person || normalized.qualifiers ? 2 : 1,
       // Pin → single id; ordinary → configured priority (default ["ddgs"]).
       priority: pin
         ? [pin]
@@ -615,11 +921,7 @@ export class ImageMediaService {
       originalQuery: normalized.subject,
       // Within the selected provider set only: raw hits do not satisfy quota.
       countTowardQuota: (hit) => {
-        const a = assessImageRelevance(hit, {
-          subject: normalized.subject,
-          entity: normalized.entity,
-          requireStrongEvidence: normalized.requireStrongEvidence,
-        });
+        const a = assessImageRelevance(hit, normalized);
         return normalized.requireStrongEvidence
           ? a.strong
           : a.topical || a.strong;
@@ -639,6 +941,8 @@ export class ImageMediaService {
               ? "auto_fallback"
               : "priority_only",
           entityId: normalized.entity?.id ?? null,
+          requiredEntities:
+            normalized.requiredEntities?.map((e) => e.id) ?? null,
           requireStrong: normalized.requireStrongEvidence,
         });
       },

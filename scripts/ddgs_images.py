@@ -33,6 +33,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="DDGS image search for qq-cli-bridge")
     parser.add_argument("--query", required=True)
     parser.add_argument("--max", type=int, default=12)
+    parser.add_argument("--page", type=int, default=1)
     args = parser.parse_args()
     query = (args.query or "").strip()
     if not query:
@@ -49,10 +50,24 @@ def main() -> int:
             }
         )
         return 2
+    page = max(1, args.page)
     try:
-        raw = list(DDGS().images(query, max_results=limit))
+        options = {"page": page} if page > 1 else {}
+        raw = list(DDGS().images(query, max_results=limit, **options))
+    except TypeError as exc:
+        if page > 1 and "unexpected keyword argument" in str(exc) and "'page'" in str(exc):
+            _emit({"ok": False, "paginationUnsupported": True})
+        else:
+            _emit({"ok": False, "error": str(exc)})
+        return 3
     except Exception as exc:  # noqa: BLE001
-        _emit({"ok": False, "error": str(exc)})
+        # DDGS raises these for an empty or timed-out search instead of returning
+        # an empty list. Keep the bridge's diagnostics consistent with fixtures.
+        if str(exc) == "No results found.":
+            _emit({"ok": True, "rowCount": 0, "results": []})
+            return 0
+        error = "ddgs timeout" if type(exc).__name__ == "TimeoutException" else str(exc)
+        _emit({"ok": False, "error": error})
         return 3
     results = []
     for item in raw:
@@ -70,7 +85,7 @@ def main() -> int:
                 "source": item.get("source") or "",
             }
         )
-    _emit({"ok": True, "results": results})
+    _emit({"ok": True, "rowCount": len(raw), "results": results})
     return 0
 
 

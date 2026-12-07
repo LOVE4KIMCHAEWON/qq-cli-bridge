@@ -317,15 +317,15 @@ With the Codex backend, the model can use Codex's **hosted** `web_search` (`web_
 
 Details: [docs/CODEX-RESTRICTED.md](./docs/CODEX-RESTRICTED.md).
 
-## DDGS image search
+## Image search
 
-Image requests are handled by the Bridge itself, not by the AI backend. The default provider is **DDGS**, a free DuckDuckGo image search through the maintained [`ddgs`](https://pypi.org/project/ddgs/) Python package. It needs no API key.
+The Bridge searches and delivers images. The configured default is **DDGS** while Pinterest is unavailable. An enabled Pinterest guest provider becomes the default for ordinary image searches. Restricted Codex can select DDGS for a specific occurrence and interpret explicit image source requests. DDGS uses the [`ddgs`](https://pypi.org/project/ddgs/) Python package and needs no API key.
 
 **Setup**
 
 ```powershell
 pip install -r requirements-images.txt     # installs ddgs>=9
-python scriptsddgs_images.py --query "cat" --max 3   # optional self-test: prints {"ok": true, ...}
+python scripts/ddgs_images.py --query "cat" --max 3   # optional self-test
 ```
 
 If `python` on `PATH` is not the interpreter that has `ddgs` installed, set `bridge.images.ddgs.pythonPath` in `data/config.json` or the `QQBRIDGE_DDGS_PYTHON` environment variable.
@@ -347,11 +347,18 @@ If `python` on `PATH` is not the interpreter that has `ddgs` installed, set `bri
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `enabled` | `true` | Turn image search on or off |
-| `providerPriority` | `["ddgs"]` | Ordered providers for ordinary requests. Options: `ddgs`, `searxng`, `duitang`, `openverse`, `pexels` |
+| `providerPriority` | `["ddgs"]` | Existing provider order when Pinterest is unavailable |
 | `autoFallback` | `false` | Legacy: append Openverse when earlier providers find nothing |
 | `ddgs.enabled` / `ddgs.pythonPath` | `true` / `python` | DDGS provider switch and interpreter |
 | `searxng.baseUrl` | `""` | Your own SearXNG instance (skipped when empty) |
 | `duitang.enabled` / `duitang.deliveryMode` | `false` / `link` | Duitang provider; `link` sends the source link instead of image bytes |
+| `pinterest.enabled` / `pinterest.authorized` / `pinterest.sdkPath` | Off | Requires deployment authorization from Pinterest and the absolute ESM entry path of the installed pinned SDK |
+
+**Pinterest SDK and smoke test**
+
+The production bundle omits the unofficial SDK while its copyright and license notice remain unresolved. The provider loads the operator-installed ESM artifact from `pinterest.sdkPath`. The tested source is ReverserID/Pinterest-Unofficial-API commit `941014d13d3479c3af5ce2d82cc8cf60e4ec2bca`. Build it with Node 24.14.0 and TypeScript 5.9.3, then pack the compiled files and install the artifact with production dependencies only and install scripts disabled. The two clean probe packs matched SHA-256 `aed9d029e4ae807db38106344d4527eaaeb30cee9978e4c9a346063794ea6aab`. For bundling, retain the upstream license notice and stage the integrity-locked artifact before the Windows production dependency install.
+
+With authorization covering guest search and the test downloads, build the bridge and run `node scripts/pinterest-smoke.mjs` with `QQBRIDGE_PINTEREST_AUTHORIZED=1` and `QQBRIDGE_PINTEREST_SDK_PATH` pointing to that SDK's installed `dist/index.js`. The smoke test uses one guest session, a search and its next bookmark, and up to two sample downloads through the Bridge downloader. It sends no QQ messages.
 
 Notes:
 
@@ -376,7 +383,7 @@ Sent as normal QQ messages; in groups, @mention the bot first.
 | `/memory forget <id>` | Deactivate one memory |
 | `/memory correct <id> <text>` | Replace one memory |
 | `/memory clear` | Clear all memories for this conversation |
-| `/image <query>` | Search images (DDGS by default) and send them to this chat. `/image --provider=<id> <query>` pins a provider |
+| `/image <query>` | Search and send images to this chat. `/image --provider=<id> <query>` pins a provider |
 | `/approve once` / `/deny` | Answer a pending "dangerous-looking message" confirmation |
 
 Any other message goes to the active AI backend.

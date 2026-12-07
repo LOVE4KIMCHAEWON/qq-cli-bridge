@@ -102,6 +102,28 @@ export async function downloadImageSafely(
   url: string,
   opts: SafeDownloadOptions,
 ): Promise<DownloadedImage> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new ImageDownloadError("Image download timed out", "timeout"));
+          controller.abort();
+        }, opts.timeoutMs);
+      }),
+      downloadWithSignal(url, opts, controller.signal),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadWithSignal(
+  url: string,
+  opts: SafeDownloadOptions,
+  signal: AbortSignal,
+): Promise<DownloadedImage> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const resolveHost = opts.resolveHost ?? assertResolvedPublicHost;
   const maxRedirects = opts.maxRedirects ?? 3;
@@ -122,21 +144,19 @@ export async function downloadImageSafely(
   }
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), opts.timeoutMs);
+    signal.throwIfAborted();
     let res: Response;
     try {
       res = await fetchImpl(current.toString(), {
         method: "GET",
         redirect: "manual",
-        signal: ac.signal,
+        signal,
         headers: {
           Accept: "image/*,*/*;q=0.8",
           "User-Agent": "qq-cli-bridge/0.1 (image-fetch; +https://github.com/local)",
         },
       });
     } catch (err) {
-      clearTimeout(timer);
       if ((err as Error).name === "AbortError") {
         throw new ImageDownloadError("Image download timed out", "timeout");
       }
@@ -144,8 +164,6 @@ export async function downloadImageSafely(
         `Image download failed: ${(err as Error).message}`,
         "network",
       );
-    } finally {
-      clearTimeout(timer);
     }
 
     if ([301, 302, 303, 307, 308].includes(res.status)) {
@@ -190,6 +208,7 @@ export async function downloadImageSafely(
     let total = 0;
     for (;;) {
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) break;
       total += value.byteLength;
       if (total > opts.maxBytes) {

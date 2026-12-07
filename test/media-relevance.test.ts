@@ -4,15 +4,12 @@ import {
   clearDeadImages,
   clearImageSearchCache,
   clearRecentlySent,
-  containsTechnicalAttributionText,
-  formatChatImageFollowUp,
   formatInternalImageAttribution,
   formatLicenseLabel,
   formatMinimalVisibleCredit,
   ImageDownloadError,
   isUnverifiedLicenseDisclaimer,
   requiresVisibleAttribution,
-  resetImageChatReplyCursorForTests,
   ImageMediaService,
   isDeadImage,
   isRetryableImageDownloadError,
@@ -223,7 +220,7 @@ describe("idol relevance gating", () => {
 });
 
 describe("QQ attribution", () => {
-  it("keeps creator/license/link internally; chat reply stays casual", () => {
+  it("keeps creator/license/link internally and formats required credit", () => {
     assert.equal(formatLicenseLabel("by 4.0"), "CC BY 4.0");
     assert.equal(formatLicenseLabel("cc0"), "CC0");
     const h = hit({
@@ -247,13 +244,6 @@ describe("QQ attribution", () => {
     assert.ok(requiresVisibleAttribution(h));
     assert.match(formatMinimalVisibleCredit(h) ?? "", /사진기자머길.*CC BY 4\.0/);
 
-    resetImageChatReplyCursorForTests();
-    const chat = formatChatImageFollowUp(h);
-    assert.match(chat, /这张不错|这张你看看|这个好棒|看看这张呢|发你一张|先看这张/);
-    assert.match(chat, /图：사진기자머길 · CC BY 4\.0/);
-    assert.doesNotMatch(chat, /未做人脸核验|非官方|open API/i);
-    assert.ok(chat.length < 80);
-
     const cc0 = hit({
       id: "pd",
       url: "https://cdn.example.com/pd.jpg",
@@ -262,8 +252,7 @@ describe("QQ attribution", () => {
       creator: "NASA",
     });
     assert.equal(requiresVisibleAttribution(cc0), false);
-    resetImageChatReplyCursorForTests();
-    assert.equal(formatChatImageFollowUp(cc0), "这张不错");
+    assert.equal(formatMinimalVisibleCredit(cc0), undefined);
   });
 
   it("never appends DDGS/SearXNG unverified license disclaimers to QQ chat", () => {
@@ -279,12 +268,6 @@ describe("QQ attribution", () => {
     assert.equal(isUnverifiedLicenseDisclaimer(legacy.license), true);
     assert.equal(requiresVisibleAttribution(legacy), false);
     assert.equal(formatMinimalVisibleCredit(legacy), undefined);
-    resetImageChatReplyCursorForTests();
-    const legacyChat = formatChatImageFollowUp(legacy);
-    assert.equal(legacyChat, "这张不错");
-    assert.doesNotMatch(legacyChat, /图：/);
-    assert.doesNotMatch(legacyChat, /许可证未验证|仅作搜索聚合|来源网页/);
-    assert.equal(containsTechnicalAttributionText(legacyChat), false);
 
     const internal = formatInternalImageAttribution(legacy);
     assert.match(internal, /许可证未验证|仅作搜索聚合|来源网页/);
@@ -299,10 +282,7 @@ describe("QQ attribution", () => {
       0,
     )!;
     assert.equal(ddgs.license, undefined);
-    resetImageChatReplyCursorForTests();
-    const ddgsChat = formatChatImageFollowUp(ddgs);
-    assert.match(ddgsChat, /这张不错|这张你看看|这个好棒|看看这张呢|发你一张|先看这张/);
-    assert.doesNotMatch(ddgsChat, /图：|许可证未验证|仅作搜索聚合|来源网页|www\.reddit/);
+    assert.equal(formatMinimalVisibleCredit(ddgs), undefined);
     assert.match(formatInternalImageAttribution(ddgs), /仅作搜索聚合/);
 
     const sx = mapSearxngResult(
@@ -315,9 +295,7 @@ describe("QQ attribution", () => {
       0,
     )!;
     assert.equal(sx.license, undefined);
-    resetImageChatReplyCursorForTests();
-    const sxChat = formatChatImageFollowUp(sx);
-    assert.doesNotMatch(sxChat, /图：|许可证未验证|SearXNG|来源网页/);
+    assert.equal(formatMinimalVisibleCredit(sx), undefined);
     assert.match(formatInternalImageAttribution(sx), /SearXNG|许可证未验证/);
   });
 });
@@ -450,7 +428,7 @@ describe("ImageMediaService relevance + download fallback (mocked)", () => {
     assert.equal(got.ok, true);
     if (got.ok) {
       assert.equal(got.hit.id, "openverse:good");
-      assert.match(got.chatReply, /这张|看看|好棒|发你/);
+      assert.equal("chatReply" in got, false);
       assert.match(got.attribution, /Wikimedia Commons/);
       assert.match(got.attribution, /티비텐/);
     }
@@ -669,7 +647,7 @@ describe("ImageMediaService relevance + download fallback (mocked)", () => {
     if (first.ok) {
       // dead1 skipped → sent wins
       assert.equal(first.hit.id, "openverse:sent");
-      assert.match(first.chatReply, /这张|看看|好棒|发你|换/);
+      assert.equal("chatReply" in first, false);
     }
     assert.equal(isDeadImage({ id: "openverse:dead1" }), true);
 

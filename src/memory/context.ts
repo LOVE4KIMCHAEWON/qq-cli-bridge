@@ -12,7 +12,11 @@ function formatMemoryLines(items: MemoryItem[], maxItems: number): string[] {
 }
 
 function formatRecent(turns: StoredTurn[]): string[] {
-  return turns.map((t) => `${t.role === "user" ? "User" : "Assistant"}: ${t.content}`);
+  return turns.map((t) =>
+    t.role === "user"
+      ? `User: ${t.content}`
+      : `Assistant (prior reply, may be wrong): ${t.content}`,
+  );
 }
 
 /**

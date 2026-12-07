@@ -195,11 +195,22 @@ describe("image session + multi-turn follow-ups", () => {
     assert.equal(parseImageIntent("继续聊").kind, "none");
   });
 
-  it("intent: 继续张元英 works without prior last (named subject)", () => {
-    assert.deepEqual(parseImageIntent("继续张元英"), {
+  it("intent: continuing a subject needs an image cue or matching image context", () => {
+    assert.equal(parseImageIntent("继续张元英").kind, "none");
+    assert.deepEqual(parseImageIntent("继续看张元英的照片"), {
       kind: "search",
       query: "张元英",
     });
+    for (const text of ["继续猜", "继续猜你猜错的", "继续猜图", "继续看", "看", "再来", "不是，你猜错歌了", "错了"]) {
+      assert.equal(parseImageIntent(text).kind, "none", text);
+      assert.equal(parseImageIntent(text, { lastImageQuery: "张元英", pendingImageQuery: "猜你猜错" }).kind, "none", text);
+    }
+    for (const text of ["再来一张", "换张图片", "换张图"]) {
+      assert.equal(parseImageIntent(text).kind, "none", text);
+      assert.deepEqual(parseImageIntent(text, { lastImageQuery: "张元英" }), {
+        kind: "search", query: "张元英", preferDifferent: true,
+      });
+    }
   });
 
   it("intent: 发啊 during unrelated chat (last only, no pending) stays none", () => {

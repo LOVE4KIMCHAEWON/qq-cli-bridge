@@ -163,9 +163,12 @@ describe("Runtime — group vs C2C allowlist separation", () => {
     );
 
     assert.equal(adapter.sent.length, 1);
-    assert.equal(adapter.sent[0]?.text, "你好群聊");
+    // Shared group Codex thread keeps one conversationId; speaker/topic notes are prefixed.
     assert.equal(adapter.sent[0]?.conversationId, "group:group-openid-1");
-    assert.ok(outbound.some((t) => t.includes("echo:你好群聊")));
+    assert.match(adapter.sent[0]?.text ?? "", /你好群聊/);
+    assert.match(adapter.sent[0]?.text ?? "", /\[Group context/);
+    assert.match(adapter.sent[0]?.text ?? "", /\[QQ group member id=/);
+    assert.ok(outbound.some((t) => t.includes("你好群聊")));
     // Must not get the C2C "not allowlisted" denial.
     assert.equal(outbound.some((t) => /not allowlisted/i.test(t)), false);
     await runtime.stop();

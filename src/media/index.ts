@@ -15,3 +15,4 @@ export * from "./rate-limit.js";
 export * from "./recent-sent.js";
 export * from "./service.js";
 export * from "./receive.js";
+export * from "./image-lock.js";

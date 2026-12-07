@@ -92,3 +92,6 @@ backup/
 backups/
 *.7z
 *.rar
+
+# Local-only vendored SDK experiments (machine-specific file: paths)
+tools/pinterest-sdk/

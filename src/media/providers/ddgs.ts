@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,14 @@ export interface DdgsScriptResponse {
   ok: boolean;
   results?: DdgsRawResult[];
   error?: string;
+  rowCount?: number;
+  paginationUnsupported?: boolean;
+}
+
+export interface DdgsPage {
+  status: "ok" | "empty" | "provider_error" | "timeout" | "pagination_unsupported";
+  providerRows: number;
+  hits: ImageSearchHit[];
 }
 
 export interface DdgsProviderOpts {
@@ -33,6 +42,7 @@ export interface DdgsProviderOpts {
     query: string,
     max: number,
     timeoutMs: number,
+    page: number,
   ) => Promise<DdgsScriptResponse>;
 }
 
@@ -81,25 +91,40 @@ function toInt(v: string | number | undefined): number | undefined {
   return undefined;
 }
 
+function readText(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 export function mapDdgsResult(
   raw: DdgsRawResult,
-  index: number,
+  _index: number,
 ): ImageSearchHit | undefined {
-  const image = raw.image?.trim();
+  const image = readText(raw?.image);
   if (!image || !/^https:\/\//i.test(image)) return undefined;
-  const landing = raw.url?.trim();
-  const idSeed = Buffer.from(image).toString("base64url").slice(0, 24);
+  const landing = readText(raw.url);
+  let identityUrl: URL;
+  try {
+    identityUrl = new URL(image);
+  } catch {
+    return undefined;
+  }
+  // URL canonicalizes scheme/host/default port. Fragments are not sent over
+  // HTTP; retain path case and ALL query parameters to avoid asset collisions.
+  identityUrl.hash = "";
+  const digest = createHash("sha256").update(identityUrl.href).digest("hex");
   const hit: ImageSearchHit = {
-    id: `ddgs:${idSeed}:${index}`,
+    id: `ddgs:${digest}`,
     provider: "ddgs",
-    title: raw.title?.trim().slice(0, 120) || undefined,
+    title: readText(raw.title)?.slice(0, 120),
+    // Retain the original URL for legacy recent-sent / dead-image URL lookups.
+    // Old truncated IDs cannot be safely aliased because they may collide.
     url: image,
-    thumbnailUrl: raw.thumbnail?.trim() || undefined,
+    thumbnailUrl: readText(raw.thumbnail),
     width: toInt(raw.width),
     height: toInt(raw.height),
     foreignLandingUrl: landing && /^https?:\/\//i.test(landing) ? landing : undefined,
-    source: raw.source?.trim() || "ddgs",
-    description: raw.title?.trim().slice(0, 200),
+    source: readText(raw.source) || "ddgs",
+    description: readText(raw.title)?.slice(0, 200),
     // No verified redistribution license — do not invent a QQ-visible credit.
     // Unverified note lives only in formatInternalImageAttribution.
   };
@@ -113,11 +138,12 @@ async function runDdgsScript(
   query: string,
   max: number,
   timeoutMs: number,
+  page: number,
 ): Promise<DdgsScriptResponse> {
   return new Promise((resolve) => {
     const child = spawn(
       pythonPath,
-      [scriptPath, "--query", query, "--max", String(max)],
+      [scriptPath, "--query", query, "--max", String(max), "--page", String(page)],
       {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
@@ -169,6 +195,30 @@ export class DdgsImageProvider implements ImageSearchProvider {
     this.runScript = opts.runScript;
   }
 
+  /** One helper invocation. The replenishment cursor owns retries and budgets. */
+  async searchPage(query: string, page: number, limit: number, timeoutMs: number): Promise<DdgsPage> {
+    let response: DdgsScriptResponse;
+    try {
+      response = await this.invoke(query, limit, timeoutMs, page);
+    } catch {
+      return { status: "provider_error", providerRows: 0, hits: [] };
+    }
+    const rows = Array.isArray(response.results) ? response.results : [];
+    const providerRows = typeof response.rowCount === "number" && Number.isFinite(response.rowCount)
+      ? Math.max(rows.length, Math.floor(response.rowCount)) : rows.length;
+    if (!response.ok) {
+      const status = response.paginationUnsupported ? "pagination_unsupported"
+        : response.error === "ddgs timeout" ? "timeout" : "provider_error";
+      return { status, providerRows, hits: [] };
+    }
+    const hits = new Map<string, ImageSearchHit>();
+    for (const [index, row] of rows.slice(0, limit).entries()) {
+      const hit = row && mapDdgsResult(row, index);
+      if (hit && !hits.has(hit.id)) hits.set(hit.id, hit);
+    }
+    return { status: hits.size ? "ok" : "empty", providerRows, hits: [...hits.values()] };
+  }
+
   async search(opts: {
     queries: string[];
     pageSize?: number;
@@ -179,7 +229,8 @@ export class DdgsImageProvider implements ImageSearchProvider {
   }): Promise<ImageSearchHit[]> {
     const limit = Math.min(40, Math.max(1, opts.pageSize ?? 12));
     const stopAfter = opts.stopAfterHits ?? limit;
-    const maxQueries = Math.min(opts.maxQueries ?? 2, 3);
+    // Duo / multi-person follow-ups need more query diversity (cap 5).
+    const maxQueries = Math.min(opts.maxQueries ?? 2, 5);
     const timeoutMs = Math.max(1_000, opts.timeoutMs ?? 12_000);
     const out: ImageSearchHit[] = [];
     const seen = new Set<string>();
@@ -190,7 +241,8 @@ export class DdgsImageProvider implements ImageSearchProvider {
       // One retry on empty/error — transient DDGS empties + prior Windows
       // encoding crashes used to surface as a permanent provider_empty.
       let attempt = 1;
-      let raw = await this.invoke(q, limit, timeoutMs);
+      let raw = await this.invoke(q, limit, timeoutMs, opts.page ?? 1);
+      if (raw.paginationUnsupported) break;
       if (!raw.ok || !Array.isArray(raw.results) || raw.results.length === 0) {
         log.info("media:ddgs_search", {
           queryLen: q.length,
@@ -202,7 +254,7 @@ export class DdgsImageProvider implements ImageSearchProvider {
         });
         await new Promise((r) => setTimeout(r, 350));
         attempt = 2;
-        raw = await this.invoke(q, limit, timeoutMs);
+        raw = await this.invoke(q, limit, timeoutMs, opts.page ?? 1);
       }
       const resultCount = Array.isArray(raw.results) ? raw.results.length : 0;
       log.info("media:ddgs_search", {
@@ -221,7 +273,9 @@ export class DdgsImageProvider implements ImageSearchProvider {
         out.push(hit);
         if (out.length >= stopAfter) return out;
       }
-      if (out.length >= Math.min(4, stopAfter)) break;
+      // Continue alternate queries until stopAfter — do not abort after 4 hits
+      // or duo pools starve on the first (often solo-heavy) query.
+      if (out.length >= stopAfter) break;
     }
     return out;
   }
@@ -230,8 +284,20 @@ export class DdgsImageProvider implements ImageSearchProvider {
     query: string,
     max: number,
     timeoutMs: number,
+    page: number,
   ): Promise<DdgsScriptResponse> {
-    if (this.runScript) return this.runScript(query, max, timeoutMs);
-    return runDdgsScript(this.pythonPath, this.scriptPath, query, max, timeoutMs);
+    if (!this.runScript) return runDdgsScript(this.pythonPath, this.scriptPath, query, max, timeoutMs, page);
+    const run = this.runScript;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        run(query, max, timeoutMs, page),
+        new Promise<DdgsScriptResponse>((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false, error: "ddgs timeout" }), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

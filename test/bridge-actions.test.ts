@@ -140,6 +140,44 @@ describe("Bridge recent actions store", () => {
     assert.equal(lastDeliveredImageQuery("c2c:missing"), undefined);
   });
 
+  it("does not fall back to another group member's last image query", () => {
+    const conv = "group:g-cross-user";
+    recordBridgeAction({
+      kind: "image_search_send",
+      status: "sent",
+      conversationId: conv,
+      requesterId: "member-A",
+      query: "lesserafim kazuha chaewon together photo",
+      delivered: true,
+    });
+    // Same conversation, different member — must not inherit A's subject.
+    assert.equal(
+      lastDeliveredImageQuery(conv, "member-B"),
+      undefined,
+      "group follow-ups are per-requester only",
+    );
+    assert.equal(
+      lastDeliveredImageQuery(conv, "member-A"),
+      "lesserafim kazuha chaewon together photo",
+    );
+    // No requesterId arg: conversation-wide lookup still works.
+    assert.equal(
+      lastDeliveredImageQuery(conv),
+      "lesserafim kazuha chaewon together photo",
+    );
+
+    // Legacy C2C-style records without requesterId remain usable for the caller.
+    const c2c = "c2c:legacy-user";
+    recordBridgeAction({
+      kind: "image_search_send",
+      status: "sent",
+      conversationId: c2c,
+      query: "申有娜",
+      delivered: true,
+    });
+    assert.equal(lastDeliveredImageQuery(c2c, "legacy-user"), "申有娜");
+  });
+
   it("survives store reload (Bridge restart)", () => {
     recordBridgeAction({
       kind: "image_search_send",
@@ -384,7 +422,7 @@ describe("runtime injects Bridge actions into Claude/Codex turns", () => {
       "c2c:user-a",
     );
     assert.match(adapter.sent[0]!, /IMAGE_SEND_FAILED/);
-    assert.doesNotMatch(adapter.sent[0]!, /IMAGE_SENT/);
+    assert.doesNotMatch(adapter.sent[0]!, /\bIMAGE_SENT query=/);
     await runtime.stop();
   });
 

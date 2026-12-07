@@ -36,6 +36,7 @@ export class PipelineTrace {
   outboundAttempts = 0;
   outboundSuccess = 0;
   outboundSkipped = 0;
+  passiveReplyAttempts = 0;
   private closed = false;
 
   constructor() {

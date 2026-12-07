@@ -12,29 +12,9 @@ const SOURCE_LABELS: Record<string, string> = {
   openverse: "Openverse",
   duitang: "堆糖",
   ddgs: "DDGS",
+  pinterest: "Pinterest",
   searxng: "SearXNG",
 };
-
-/** Casual follow-ups after a successful QQ image send (no metadata). */
-const CHAT_REPLIES = [
-  "这张不错",
-  "这张你看看",
-  "这个好棒",
-  "看看这张呢",
-  "发你一张",
-  "先看这张",
-] as const;
-
-/** PreferDifferent / “换一张” variants. */
-const CHAT_REPLIES_DIFFERENT = [
-  "换了张，看看合不合你口味",
-  "换一张试试",
-  "再来一张这个",
-  "换了，你看看",
-  "这张呢",
-] as const;
-
-let chatReplyCursor = 0;
 
 /**
  * Aggregator / scrape disclaimers that were historically stuffed into `hit.license`.
@@ -141,29 +121,6 @@ export function containsTechnicalAttributionText(text: string): boolean {
 }
 
 /**
- * Short conversational QQ text after a successful image send.
- * Rotates phrases; optionally appends minimal license credit (no tech disclaimers).
- */
-export function formatChatImageFollowUp(
-  hit: ImageSearchHit,
-  opts: { preferDifferent?: boolean } = {},
-): string {
-  const pool = opts.preferDifferent ? CHAT_REPLIES_DIFFERENT : CHAT_REPLIES;
-  const phrase = pool[chatReplyCursor % pool.length]!;
-  chatReplyCursor += 1;
-  const credit = formatMinimalVisibleCredit(hit);
-  if (!credit || containsTechnicalAttributionText(credit)) return phrase;
-  const out = `${phrase}\n${credit}`.slice(0, 80);
-  if (containsTechnicalAttributionText(out)) return phrase;
-  return out;
-}
-
-/** @internal test helper — reset rotation. */
-export function resetImageChatReplyCursorForTests(): void {
-  chatReplyCursor = 0;
-}
-
-/**
  * Internal / Bridge-action attribution — not shown as QQ image caption.
  * Keeps creator, license, landing URL for traceability.
  */
@@ -211,8 +168,7 @@ export function formatInternalImageAttribution(hit: ImageSearchHit): string {
 }
 
 /**
- * @deprecated Prefer formatChatImageFollowUp for QQ text and
- * formatInternalImageAttribution for logs. Kept for provider hit.attribution.
+ * @deprecated Prefer formatInternalImageAttribution for internal credits.
  */
 export function formatQqImageCaption(hit: ImageSearchHit): string {
   return formatInternalImageAttribution(hit);

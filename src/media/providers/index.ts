@@ -2,6 +2,7 @@ import type { ImageSearchHit, ImageMediaConfig, ImageProviderId } from "../types
 import { DdgsImageProvider } from "./ddgs.js";
 import { DuitangImageProvider, buildDuitangQueries } from "./duitang.js";
 import { OpenverseImageProvider } from "./openverse-provider.js";
+import { pinterestConfigured, tryCreatePinterestProvider } from "./pinterest.js";
 import { tryCreatePexelsProvider } from "./pexels.js";
 import { tryCreateSearxngProvider } from "./searxng.js";
 import { dedupeHits, type ImageSearchProvider } from "./types.js";
@@ -35,6 +36,7 @@ export {
 export const DEFAULT_PROVIDER_PRIORITY: ImageProviderId[] = ["ddgs"];
 
 export interface ProviderBuildOpts {
+  pinterest?: ImageMediaConfig["pinterest"];
   openverseClientId?: string;
   openverseClientSecret?: string;
   pexelsApiKey?: string;
@@ -59,6 +61,8 @@ export function buildImageProviderRegistry(
   fetchImpl: typeof fetch = fetch,
 ): Map<string, ImageSearchProvider> {
   const byId = new Map<string, ImageSearchProvider>();
+  const pinterest = tryCreatePinterestProvider(opts.pinterest, fetchImpl);
+  if (pinterest) byId.set(pinterest.id, pinterest);
 
   const ddgsOn = opts.ddgsEnabled !== false;
   if (ddgsOn) {
@@ -222,9 +226,10 @@ export async function searchAcrossProviders(
         page: opts.page,
         timeoutMs: opts.timeoutMs,
         stopAfterHits: remaining + 2,
+        // Duo replenishment needs up to 4–5 query variants; do not hard-cap at 2.
         maxQueries:
           p.id === "duitang" || p.id === "ddgs" || p.id === "searxng"
-            ? Math.min(opts.maxQueries ?? 2, 2)
+            ? Math.min(opts.maxQueries ?? 2, 5)
             : opts.maxQueries,
       });
       let acceptedThis = 0;
@@ -282,6 +287,7 @@ export function enabledProviderIds(
     | "ddgs"
     | "searxng"
     | "providerPriority"
+    | "pinterest"
     | "autoFallback"
   > = {},
 ): string[] {
@@ -289,6 +295,7 @@ export function enabledProviderIds(
     cfg.providerPriority?.length ? cfg.providerPriority : DEFAULT_PROVIDER_PRIORITY;
   const ids: string[] = [];
   for (const id of priority) {
+    if (id === "pinterest" && !pinterestConfigured(cfg.pinterest)) continue;
     if (id === "ddgs" && cfg.ddgs?.enabled === false) continue;
     if (id === "searxng") {
       const url = (cfg.searxng?.baseUrl || process.env.SEARXNG_BASE_URL || "").trim();

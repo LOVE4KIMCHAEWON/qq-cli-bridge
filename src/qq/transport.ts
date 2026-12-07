@@ -19,6 +19,7 @@ import {
   formatGroupAccessBlockHint,
 } from "./access.js";
 import { normalizeInboundQqText, stripQqMentionMarkers } from "./mentions.js";
+import { reserveQqReply } from "./reply-budget.js";
 import {
   extractInboundImages,
   type QqInboundAttachmentLike,
@@ -33,6 +34,9 @@ export type InboundHandler = (msg: {
   raw: QQBotInboundMessage;
   attachments: QqInboundAttachmentLike[];
   trace: PipelineTrace;
+  mentionOnly?: boolean;
+  replyRefs?: string[];
+  quotedText?: string;
 }) => Promise<void>;
 
 export class QqTransport {
@@ -187,8 +191,8 @@ export class QqTransport {
     bot.on("error", (err) => log.error("QQ error", { message: err.message }));
 
     // Exactly one message listener on this bot instance.
-    bot.on("message", async (_ctx, msg) => {
-      await this.dispatchInbound(bot, msg);
+    bot.on("message", async (ctx, msg) => {
+      await this.dispatchInbound(bot, msg, ctx.state.mention?.wasMentioned === true);
     });
 
     // Observe non-message gateway events (lifecycle, etc.) without treating them as chat.
@@ -245,7 +249,7 @@ export class QqTransport {
     ]);
   }
 
-  private async dispatchInbound(_bot: QQBot, msg: QQBotInboundMessage): Promise<void> {
+  private async dispatchInbound(_bot: QQBot, msg: QQBotInboundMessage, wasMentioned = false): Promise<void> {
     const trace = new PipelineTrace();
     const conversationId = `${msg.replyTarget.scope}:${msg.replyTarget.targetId}`;
     // Defense in depth: sanitize again here even if middleware missed a format.
@@ -300,10 +304,12 @@ export class QqTransport {
     const attachments = msg.attachments ?? [];
     const imageCount = extractInboundImages(attachments).length;
 
-    // @-only group pings leave empty content after stripBotMention — still acknowledge.
-    // Image-only messages (no text) must still reach the runtime.
-    if (!text && imageCount === 0) {
-      if (msg.kind === "group" || msg.replyTarget.scope === "group") {
+    const mentionOnly = !text && attachments.length === 0 && msg.kind === "group" &&
+      msg.replyTarget.scope === "group" && wasMentioned;
+    // Image-only messages still reach the runtime. Keep the existing behavior
+    // for unrecognized attachments and empty private input.
+    if (!text && imageCount === 0 && !mentionOnly) {
+      if (wasMentioned && (msg.kind === "group" || msg.replyTarget.scope === "group")) {
         log.info("qq:inbound_empty_after_mention_strip", {
           conversationId,
           rawEventType: msg.rawEventType,
@@ -336,6 +342,13 @@ export class QqTransport {
     }
 
     try {
+      const raw = msg.raw as { message_reference?: { message_id?: unknown } } | undefined;
+      const replyRefs = [msg.refMsgIdx, raw?.message_reference?.message_id]
+        .filter((ref): ref is string => typeof ref === "string" && ref.length > 0);
+      const quoted = msg.msgType === 103 && msg.refMsgIdx ? msg.msgElements?.[0] : undefined;
+      const quotedText = quoted?.msg_idx === msg.refMsgIdx && typeof quoted?.content === "string"
+        ? quoted.content.trim().slice(0, 500) || undefined
+        : undefined;
       await this.onMessage({
         text,
         senderId: msg.senderId || "unknown",
@@ -345,6 +358,9 @@ export class QqTransport {
         raw: msg,
         attachments,
         trace,
+        mentionOnly,
+        replyRefs,
+        quotedText,
       });
       log.info("qq:inbound_handler_done", {
         conversationId,
@@ -371,10 +387,14 @@ export class QqTransport {
   async sendImageBuffer(
     target: ReplyTarget,
     buffer: Buffer,
-    opts?: { content?: string; trace?: PipelineTrace },
+    opts?: {
+      content?: string;
+      trace?: PipelineTrace;
+      onReceipt?: (id: string, refIdx?: string) => void;
+    },
   ): Promise<boolean> {
     if (!this.bot) throw new Error("QQ bot not started");
-    if (!buffer?.length) {
+    if (!buffer?.length || !reserveQqReply(target, opts?.trace)) {
       opts?.trace?.markOutbound("skipped");
       return false;
     }
@@ -382,11 +402,12 @@ export class QqTransport {
       const caption = opts?.content
         ? sanitizeForQq(opts.content, this.config.bridge.maxQqReplyChars)
         : undefined;
-      await this.bot.sendImage(
+      const receipt = await this.bot.sendImage(
         target,
         { buffer },
         caption ? { content: caption } : undefined,
       );
+      if (!receipt?.message?.id) throw new Error("QQ returned no image send receipt");
       opts?.trace?.markOutbound("success");
       log.info("qq:outbound_image_ok", {
         scope: target.scope,
@@ -394,6 +415,7 @@ export class QqTransport {
         bytes: buffer.length,
         stage: "sent",
       });
+      opts?.onReceipt?.(receipt.message.id, receipt.message.ext_info?.ref_idx);
       return true;
     } catch (err) {
       opts?.trace?.markOutbound("error");
@@ -413,15 +435,16 @@ export class QqTransport {
   ): Promise<boolean> {
     if (!this.bot) throw new Error("QQ bot not started");
     const max = this.config.bridge.maxQqReplyChars;
-    const clean = sanitizeForQq(text, max);
-    if (!clean) {
+    const clean = sanitizeForQq(text, max, true);
+    if (!clean || !reserveQqReply(target, trace)) {
       trace?.markOutbound("skipped");
       return false;
     }
     try {
       // SDK routes by scope: C2C → /v2/users/{openid}/messages,
       // group → /v2/groups/{group_openid}/messages.
-      await this.bot.sendText(target, clean);
+      const receipt = await this.bot.sendText(target, clean);
+      if (!receipt?.id) throw new Error("QQ returned no text send receipt");
       trace?.markOutbound("success");
       log.info("qq:outbound_ok", {
         scope: target.scope,
@@ -442,9 +465,10 @@ export class QqTransport {
     }
   }
 
-  async sendTyping(target: ReplyTarget): Promise<void> {
+  async sendTyping(target: ReplyTarget, trace?: PipelineTrace): Promise<void> {
     if (!this.bot) return;
     if (target.scope !== "c2c") return;
+    if (!reserveQqReply(target, trace)) return;
     try {
       await this.bot.sendTyping(target);
     } catch (err) {

@@ -2,14 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assessImageRelevance,
-  containsTechnicalAttributionText,
-  formatChatImageFollowUp,
   formatInternalImageAttribution,
   formatMinimalVisibleCredit,
   listRelevantImages,
   matchImageEntity,
   normalizeImageSearchQuery,
-  resetImageChatReplyCursorForTests,
   searchAcrossProviders,
   type ImageSearchProvider,
 } from "../src/media/index.js";
@@ -362,7 +359,7 @@ describe("validation-aware provider fallback", () => {
 });
 
 describe("QQ caption policy for aggregator hits", () => {
-  it("DDGS Minji follow-up stays casual without technical attribution", () => {
+  it("DDGS Minji metadata stays internal without a visible credit", () => {
     const h = hit({
       id: "ddgs:mj",
       provider: "ddgs",
@@ -371,12 +368,7 @@ describe("QQ caption policy for aggregator hits", () => {
       source: "www.reddit.com",
       foreignLandingUrl: "https://www.reddit.com/r/x/",
     });
-    resetImageChatReplyCursorForTests();
-    const chat = formatChatImageFollowUp(h);
-    assert.match(chat, /这张不错|这张你看看|这个好棒|看看这张呢|发你一张|先看这张/);
-    assert.doesNotMatch(chat, /图：|许可证未验证|仅作搜索聚合|来源网页|www\.reddit/);
     assert.equal(formatMinimalVisibleCredit(h), undefined);
-    assert.equal(containsTechnicalAttributionText(chat), false);
     assert.match(formatInternalImageAttribution(h), /仅作搜索聚合|许可证未验证/);
   });
 });

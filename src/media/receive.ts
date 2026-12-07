@@ -73,7 +73,40 @@ export function imageReceivedAckText(count: number): string {
  */
 export function imagePresenceNoteForModel(count: number): string {
   return (
-    `[系统提示：用户本回合附带了 ${count} 张图片。` +
-    `当前后端无法查看图片像素内容，请勿编造图片描述；仅根据用户文字回复。]`
+    `[系统提示：当前 QQ 成员本回合附带了 ${count} 张图片（成员上传，不是 Bridge 搜图投递）。` +
+    `当前后端无法查看图片像素内容，请勿编造图片描述或认人；仅根据用户文字回复。` +
+    `不要把这张附件当成机器人刚刚搜图成功。]`
+  );
+}
+
+/** User asks who/what is in an attached image — Bridge cannot inspect pixels. */
+export function looksLikeVisionIdentityAsk(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return /^(?:这是谁|这张是谁|图里是谁|照片里是谁|识别一下|这是什么|图里是什么|这张图是谁|看看这是谁)(?:[？?！!。.\s]*)$/u.test(
+    t,
+  );
+}
+
+/** Honest reply when user wants identification we cannot perform. */
+export function visionIdentityUnsupportedText(): string {
+  return "我现在看不到图片内容，没法从照片里认出是谁。你可以用文字告诉我想查的人名，或者说「来张…」。";
+}
+
+/** User-facing text when the agent returns no assistant content. */
+export function emptyAgentTurnUserText(): string {
+  return "这次没能生成有效回复，请再试一次或换个说法。";
+}
+
+/** Detect English adapter empty-turn stubs that should not leak to QQ. */
+export function isEmptyAgentTurnStub(text: string): boolean {
+  const t = text.trim();
+  return (
+    /^Codex returned no (?:assistant|readable assistant) message for this turn\.?$/i.test(
+      t,
+    ) ||
+    /^Claude returned no assistant message for this turn\.?$/i.test(t) ||
+    /^Gemini returned no assistant message for this turn\.?$/i.test(t) ||
+    /^\(empty agent response\)$/i.test(t)
   );
 }

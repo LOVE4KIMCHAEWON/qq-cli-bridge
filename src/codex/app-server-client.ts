@@ -62,6 +62,7 @@ export interface CodexAppServerUsage {
 }
 
 export interface CodexTurnResult {
+  structuredText?: string;
   text: string;
   threadId: string;
   turnId?: string;
@@ -103,7 +104,17 @@ export class CodexAppServerClient {
     resolve: (v: CodexTurnResult) => void;
     reject: (e: Error) => void;
     handlers?: CodexTurnHandlers;
+    /** Completed agentMessage item texts (preferred final source). */
     messages: string[];
+    /**
+     * Streaming agentMessage deltas — used only when `messages` is empty
+     * (some Codex builds complete a turn without a final item/completed text).
+     * Never invent content; empty stays empty.
+     */
+    deltaText: string;
+    finalMessages: string[];
+    completedOnly: boolean;
+    fallbackToDeltas: boolean;
     usage?: CodexAppServerUsage;
     webSearchCompleted: boolean;
     promptSentAt: number;
@@ -292,6 +303,8 @@ export class CodexAppServerClient {
     cwd?: string;
     model?: string;
     developerInstructions?: string;
+    ephemeral?: boolean;
+    timeoutMs?: number;
   } = {}): Promise<{ threadId: string }> {
     const rpc = this.requireRpc();
     const developerInstructions =
@@ -304,11 +317,15 @@ export class CodexAppServerClient {
       approvalsReviewer: "user",
       sandbox: this.sandbox,
       // Explicit per-thread override — same as successful standalone probes.
-      config: this.restricted ? { web_search: "live" } : undefined,
+      config: this.restricted ? { web_search: opts.ephemeral ? "disabled" : "live" } : undefined,
+      ...(opts.ephemeral ? { ephemeral: true } : {}),
       ...(developerInstructions
         ? { developerInstructions }
         : {}),
-    })) as { thread?: { id?: string }; threadId?: string };
+    }, opts.timeoutMs)) as { thread?: { id?: string; ephemeral?: boolean }; threadId?: string };
+    if (opts.ephemeral && result.thread?.ephemeral !== true) {
+      throw new Error("Codex did not confirm an ephemeral thread");
+    }
 
     const threadId = result.thread?.id ?? result.threadId;
     if (!threadId) throw new Error("Codex thread/start returned no thread id");
@@ -341,7 +358,14 @@ export class CodexAppServerClient {
   async turnStart(
     threadId: string,
     text: string,
-    opts: { model?: string; handlers?: CodexTurnHandlers } = {},
+    opts: {
+      model?: string;
+      handlers?: CodexTurnHandlers;
+      outputSchema?: object;
+      completedOnly?: boolean;
+      fallbackToDeltas?: boolean;
+      timeoutMs?: number;
+    } = {},
   ): Promise<CodexTurnResult> {
     if (this.activeTurn) {
       throw new Error("Codex turn already in progress");
@@ -351,8 +375,9 @@ export class CodexAppServerClient {
 
     return new Promise<CodexTurnResult>((resolve, reject) => {
       const timer = setTimeout(() => {
+        this.lastTurnCompletionUnknown = true;
         this.failActive(new Error("Codex turn timed out"));
-      }, this.promptTimeoutMs);
+      }, opts.timeoutMs ?? this.promptTimeoutMs);
 
       this.activeTurn = {
         threadId,
@@ -360,23 +385,29 @@ export class CodexAppServerClient {
         reject,
         handlers: opts.handlers,
         messages: [],
+        deltaText: "",
+        finalMessages: [],
+        completedOnly: opts.completedOnly ?? false,
+        fallbackToDeltas: opts.fallbackToDeltas ?? !opts.completedOnly,
         webSearchCompleted: false,
         promptSentAt,
         timer,
       };
 
+      const active = this.activeTurn;
       rpc
         .request("turn/start", {
           threadId,
           input: [{ type: "text", text }],
           model: opts.model,
+          ...(opts.outputSchema ? { outputSchema: opts.outputSchema } : {}),
         })
         .then((res) => {
           const turn = (res as { turn?: { id?: string; status?: string } })?.turn;
-          if (this.activeTurn) this.activeTurn.turnId = turn?.id;
+          if (this.activeTurn === active) active.turnId = turn?.id;
         })
         .catch((err) => {
-          this.failActive(err as Error);
+          if (this.activeTurn === active) this.failActive(err as Error);
         });
     });
   }
@@ -417,6 +448,7 @@ export class CodexAppServerClient {
             ? (p as { text: string }).text
             : "";
       if (delta && this.activeTurn) {
+        this.activeTurn.deltaText += delta;
         if (!this.activeTurn.firstTextAt) {
           this.activeTurn.firstTextAt = Date.now();
           this.activeTurn.handlers?.onFirstText?.();
@@ -435,6 +467,7 @@ export class CodexAppServerClient {
           const summary = `${method}:${forbidden}`;
           this.activeTurn.handlers?.onForbiddenTool?.(summary);
           log.warn("codex-app-server:forbidden_tool", { summary });
+          this.lastTurnCompletionUnknown = true;
           this.failActive(
             new Error(
               `Codex restricted mode blocked local tool activity (${forbidden}).`,
@@ -454,6 +487,9 @@ export class CodexAppServerClient {
         // Prefer final_answer when present; otherwise collect all agentMessage text.
         if (phase === "final_answer" || phase == null || phase === "commentary") {
           if (item.text.trim()) this.activeTurn.messages.push(item.text.trim());
+        }
+        if ((phase === "final_answer" || phase == null) && item.text.trim()) {
+          this.activeTurn.finalMessages.push(item.text.trim());
         }
         if (!this.activeTurn.firstTextAt && item.text.trim()) {
           this.activeTurn.firstTextAt = Date.now();
@@ -546,18 +582,28 @@ export class CodexAppServerClient {
     if (!cur) return;
     clearTimeout(cur.timer);
     this.activeTurn = undefined;
-    // Prefer last agentMessage (usually final_answer) when multiple exist.
-    const rawText =
-      cur.messages.length > 0
-        ? cur.messages.length === 1
-          ? cur.messages[0]!
-          : cur.messages.join("\n\n")
-        : "";
+    // Prefer completed agentMessage items; fall back to streamed deltas only
+    // when no completed text arrived (never invent content from tools/reasoning).
+    const finals = cur.finalMessages;
+    let rawText = (cur.completedOnly ? finals : cur.messages).join("\n\n");
+    if (cur.fallbackToDeltas && !rawText.trim() && !cur.messages.length && cur.deltaText.trim()) {
+      rawText = cur.deltaText.trim();
+    }
     const text = this.restricted
       ? applyCodexWebSearchHonesty(rawText, cur.webSearchCompleted)
       : rawText;
+    if (!text.trim()) {
+      log.info("codex-app-server:empty_turn", {
+        threadId: cur.threadId,
+        turnId: cur.turnId ?? null,
+        webSearchCompleted: cur.webSearchCompleted,
+        hadCompletedMessages: cur.messages.length > 0,
+        hadDeltas: cur.deltaText.length > 0,
+      });
+    }
     cur.resolve({
       text,
+      structuredText: finals.length === 1 ? finals[0] : undefined,
       threadId: cur.threadId,
       turnId: cur.turnId,
       usage: cur.usage,

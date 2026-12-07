@@ -483,7 +483,7 @@ describe("runtime image routing — C2C / group / access", () => {
     return { runtime, adapter, texts, images, imageTargets, events };
   }
 
-  it("C2C /image sends image first then short text, never reaches the model", async () => {
+  it("C2C /image sends the image alone for a bare request", async () => {
     const { runtime, adapter, texts, images, imageTargets, events } =
       wireRuntime({});
     await runtime.handleQqMessage(
@@ -496,9 +496,8 @@ describe("runtime image routing — C2C / group / access", () => {
     assert.equal(adapter.sent.length, 0);
     assert.equal(images.length, 1);
     assert.equal(imageTargets[0]?.scope, "c2c");
-    assert.equal(texts.length, 1);
-    assert.equal(texts[0], "这张不错");
-    assert.deepEqual(events, ["image", "text:这张不错"]);
+    assert.equal(texts.length, 0);
+    assert.deepEqual(events, ["image"]);
     assert.doesNotMatch(
       texts.join("\n"),
       /未做人脸|非官方|图源：|许可证未验证|仅作搜索聚合|来源网页|图：/,
@@ -589,9 +588,8 @@ describe("runtime image routing — C2C / group / access", () => {
     assert.equal(adapter.sent.length, 0, "must not forward to LLM");
     assert.equal(images.length, 1, "Bridge must attempt image send");
     assert.equal(imageTargets[0]?.scope, "group");
-    assert.equal(texts.length, 1);
-    assert.deepEqual(events[0], "image");
-    assert.match(events[1] ?? "", /^text:/);
+    assert.equal(texts.length, 0);
+    assert.deepEqual(events, ["image"]);
     assert.doesNotMatch(texts.join("\n"), /正在路上|抽风|没法触发|未做人脸|非官方/);
     await runtime.stop();
   });
@@ -705,8 +703,7 @@ describe("runtime image routing — C2C / group / access", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.q, "申有娜");
     assert.equal(calls[0]?.prefer, true);
-    assert.equal(texts.length, 1);
-    assert.match(texts[0]!, /换了张|合不合你口味/);
+    assert.equal(texts.length, 0);
     assert.doesNotMatch(texts.join("\n"), /\/image|未做人脸|非官方/);
     await runtime.stop();
     clearBridgeActionsForTests();

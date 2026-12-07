@@ -1,5 +1,6 @@
 export type ImageProviderId =
   | "ddgs"
+  | "pinterest"
   | "searxng"
   | "duitang"
   | "openverse"
@@ -34,6 +35,14 @@ export interface SearxngProviderConfig {
   enabled?: boolean;
 }
 
+export interface PinterestProviderConfig {
+  enabled?: boolean;
+  /** Operator confirms Pinterest permits this deployment's guest access. */
+  authorized?: boolean;
+  /** Absolute path to the operator-installed pinned SDK's ESM entry point. */
+  sdkPath?: string;
+}
+
 export interface ImageSearchHit {
   id: string;
   provider: ImageProviderId;
@@ -47,6 +56,8 @@ export interface ImageSearchHit {
   licenseUrl?: string;
   creator?: string;
   foreignLandingUrl?: string;
+  pinId?: string;
+  externalSourceUrl?: string;
   /** Attribution line safe to show in QQ. */
   attribution?: string;
   tags?: string[];
@@ -106,6 +117,7 @@ export interface ImageMediaConfig {
   duitang?: DuitangProviderConfig;
   ddgs?: DdgsProviderConfig;
   searxng?: SearxngProviderConfig;
+  pinterest?: PinterestProviderConfig;
 }
 
 export interface InboundImageAttachment {
@@ -143,5 +155,5 @@ export const DEFAULT_IMAGE_MEDIA_CONFIG: Required<
   minWidth: 200,
   minHeight: 200,
   rateLimitPerMinute: 12,
-  maxImagesPerRequest: 3,
+  maxImagesPerRequest: 5,
 };

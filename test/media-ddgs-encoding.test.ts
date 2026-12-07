@@ -212,8 +212,11 @@ describe("Chaewon + Iroha regressions (shared DDGS drop point)", () => {
 
   it("ILLIT Iroha: fandom titles map + topical pass under DDGS-only", async () => {
     const normalized = normalizeImageSearchQuery("ILLIT Iroha");
-    assert.equal(normalized.entity, undefined);
-    assert.deepEqual(normalized.searchQueries.slice(0, 1), ["ILLIT Iroha"]);
+    assert.equal(normalized.entity?.id, "illit-iroha");
+    assert.equal(normalized.requireStrongEvidence, true);
+    assert.ok(
+      normalized.searchQueries.some((q) => /Iroha|이로하|外园彩羽/i.test(q)),
+    );
 
     const rawResults = [
       {
@@ -240,20 +243,17 @@ describe("Chaewon + Iroha regressions (shared DDGS drop point)", () => {
       .filter((h): h is NonNullable<typeof h> => !!h);
     assert.equal(mapped.length, 3, "before: encoding crash → 0 mapped");
 
-    const topical = mapped.filter(
-      (h) =>
-        assessImageRelevance(h, {
-          subject: normalized.subject,
-          requireStrongEvidence: false,
-        }).topical ||
-        assessImageRelevance(h, {
-          subject: normalized.subject,
-          requireStrongEvidence: false,
-        }).strong,
-    );
+    const topical = mapped.filter((h) => {
+      const a = assessImageRelevance(h, {
+        subject: normalized.subject,
+        entity: normalized.entity,
+        requireStrongEvidence: true,
+      });
+      return a.strong || a.topical;
+    });
     assert.ok(
       topical.length >= 2,
-      `expected ≥2 topical Iroha hits, got ${topical.length}`,
+      `expected ≥2 strong/topical Iroha hits, got ${topical.length}`,
     );
 
     const svc = new ImageMediaService(

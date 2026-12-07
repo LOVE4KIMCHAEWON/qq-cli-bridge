@@ -292,8 +292,7 @@ describe("duitang provider registry + delivery modes", () => {
       assert.equal(got.delivery, "image");
       assert.ok(got.downloaded);
       assert.equal(got.downloaded!.byteLength, PNG_1X1.length);
-      assert.match(got.chatReply, /这张|看看|好棒|发你|换/);
-      assert.doesNotMatch(got.chatReply, /未做人脸|非官方|署名\+非商业/);
+      assert.equal("chatReply" in got, false);
       assert.match(got.attribution, /堆糖/);
     }
   });

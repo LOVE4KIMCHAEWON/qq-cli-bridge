@@ -13,7 +13,7 @@ const PERSONA_LEAK =
 /**
  * Strip ANSI and drop sensitive / noisy terminal lines before QQ delivery.
  */
-export function sanitizeForQq(text: string, maxChars = 3500): string {
+export function sanitizeForQq(text: string, maxChars = 3500, preserveParagraphs = false): string {
   let clean = stripAnsi(text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   if (PERSONA_LEAK.test(clean)) {
     // Refuse to forward obvious Persona / system-prompt dumps.
@@ -21,7 +21,7 @@ export function sanitizeForQq(text: string, maxChars = 3500): string {
   }
   const lines = clean.split("\n").filter((line) => {
     const t = line.trim();
-    if (!t) return false;
+    if (!t) return preserveParagraphs;
     if (SENSITIVE.test(t)) return false;
     if (NOISE_LINE.test(t)) return false;
     return true;
